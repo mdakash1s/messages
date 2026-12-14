@@ -47,18 +47,40 @@ jobs:
           java-version: "21"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: >-
+            platform-tools
+            platforms;android-36.1
+            build-tools;36.0.0
+
+      - name: Accept Android SDK licenses
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
       - name: Prepare Gradle wrapper & keystores
         env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
         run: |
+          sed -i 's/\r$//' gradlew
           chmod +x gradlew
-          if [ -f debug.keystore.base64 ]; then
-            tr -d '\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n' | base64 -d > debug.keystore || rm -f debug.keystore
+          elif [ -s debug.keystore.base64 ]; then
+            tr -d '\r\n' < debug.keystore.base64 | base64 -d > debug.keystore || rm -f debug.keystore
+          fi
+          if [ ! -s debug.keystore ] || ! keytool -list -keystore debug.keystore -storepass android >/dev/null 2>&1; then
+            rm -f debug.keystore
+            keytool -genkeypair -v -keystore debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
           fi
           printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n' | base64 -d > "${RUNNER_TEMP}/my-upload-key.jks"
 
@@ -73,7 +95,9 @@ jobs:
           if [ "$BUILD_AAB" = "true" ]; then
             TASKS="$TASKS :app:bundleRelease"
           fi
-          ./gradlew --no-daemon --stacktrace $TASKS
+          ./gradlew --no-daemon --stacktrace --max-workers=2 \
+            "-Dorg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
+            $TASKS
 
       - name: Clean up keystores
         if: always()
@@ -81,13 +105,21 @@ jobs:
 
       - name: Summarize Release outputs
         run: |
+          shopt -s nullglob
           echo "### Release Build Outputs" >> "$GITHUB_STEP_SUMMARY"
           for file in app/build/outputs/apk/release/*.apk app/build/outputs/bundle/release/*.aab; do
-            if [ -f "$file" ]; then
-              size=$(du -h "$file" | cut -f1)
-              echo "- \`$(basename "$file")\` — **$size**" >> "$GITHUB_STEP_SUMMARY"
-            fi
+            size=$(du -h "$file" | cut -f1)
+            echo "- \`$(basename "$file")\` — **$size**" >> "$GITHUB_STEP_SUMMARY"
           done
+
+      - name: Upload test report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-unit-test-report
+          path: app/build/reports/tests/testDebugUnitTest/
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Upload Release APK
         uses: actions/upload-artifact@v4
