@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Messages</string>
+    <string name="notification_channel_messages_name">Incoming Messages</string>
+    <string name="notification_channel_messages_desc">Notifications for newly received SMS messages</string>
+    <string name="notification_channel_scheduled_name">Scheduled Messages</string>
+    <string name="notification_channel_scheduled_desc">Status alerts for scheduled SMS delivery</string>
+</resources>

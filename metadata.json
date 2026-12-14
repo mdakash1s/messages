@@ -1,0 +1,6 @@
+{
+  "name": "Messages",
+  "description": "A fast, privacy-first native Android SMS client built with Jetpack Compose, Material 3, dual-SIM support, local OTP detection, spam filtering, scheduled messages, and local encrypted backup.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

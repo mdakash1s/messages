@@ -1,0 +1,176 @@
+package com.messages.app.data.contacts
+
+import android.content.Context
+import android.database.ContentObserver
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.provider.ContactsContract
+import android.util.LruCache
+import com.messages.app.core.common.PhoneNumberNormalizer
+import com.messages.app.core.permissions.PermissionAndRoleHelper
+import com.messages.app.domain.model.ContactInfo
+import com.messages.app.domain.repository.ContactsRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
+
+class ContactsDataSource(private val context: Context) : ContactsRepository {
+
+    private val avatarCache = LruCache<String, Bitmap>(64)
+
+    override fun observeContacts(): Flow<List<ContactInfo>> = callbackFlow {
+        val initial = loadAllContacts()
+        trySend(initial)
+
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                trySend(loadAllContactsSync())
+            }
+        }
+        if (PermissionAndRoleHelper.hasContactsPermission(context)) {
+            runCatching {
+                context.contentResolver.registerContentObserver(
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    true,
+                    observer
+                )
+            }
+        }
+        awaitClose {
+            runCatching { context.contentResolver.unregisterContentObserver(observer) }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    override suspend fun searchContacts(query: String): List<ContactInfo> = withContext(Dispatchers.IO) {
+        val all = loadAllContactsSync()
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return@withContext all
+        val normalizedQuery = PhoneNumberNormalizer.matchingKey(trimmed)
+        all.filter { contact ->
+            contact.displayName.contains(trimmed, ignoreCase = true) ||
+                contact.phoneNumber.contains(trimmed, ignoreCase = true) ||
+                (normalizedQuery.isNotEmpty() &&
+                    PhoneNumberNormalizer.matchingKey(contact.phoneNumber).contains(normalizedQuery))
+        }
+    }
+
+    override suspend fun lookupContactByAddress(address: String): ContactInfo? = withContext(Dispatchers.IO) {
+        if (!PermissionAndRoleHelper.hasContactsPermission(context) || address.isBlank()) {
+            return@withContext null
+        }
+        val uri = Uri.withAppendedPath(
+            ContactsContract.PhoneLookup.CONTENT_FILTER_URI,
+            Uri.encode(address)
+        )
+        runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(
+                    ContactsContract.PhoneLookup._ID,
+                    ContactsContract.PhoneLookup.DISPLAY_NAME,
+                    ContactsContract.PhoneLookup.NUMBER,
+                    ContactsContract.PhoneLookup.PHOTO_THUMBNAIL_URI
+                ),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val id = cursor.getLong(0)
+                    val name = cursor.getString(1).orEmpty()
+                    val number = cursor.getString(2).orEmpty().ifBlank { address }
+                    val photo = cursor.getString(3)
+                    ContactInfo(
+                        id = id,
+                        displayName = name,
+                        phoneNumber = number,
+                        normalizedNumber = PhoneNumberNormalizer.normalize(number),
+                        photoUri = photo
+                    )
+                } else null
+            }
+        }.getOrNull()
+    }
+
+    suspend fun loadAllContacts(): List<ContactInfo> = withContext(Dispatchers.IO) {
+        loadAllContactsSync()
+    }
+
+    suspend fun loadAvatarBitmap(photoUri: String?): Bitmap? = withContext(Dispatchers.IO) {
+        if (photoUri.isNullOrBlank()) return@withContext null
+        avatarCache.get(photoUri)?.let { return@withContext it }
+        runCatching {
+            context.contentResolver.openInputStream(Uri.parse(photoUri))?.use { stream ->
+                BitmapFactory.decodeStream(stream)
+            }
+        }.getOrNull()?.also { bitmap ->
+            avatarCache.put(photoUri, bitmap)
+        }
+    }
+
+    private fun loadAllContactsSync(): List<ContactInfo> {
+        if (!PermissionAndRoleHelper.hasContactsPermission(context)) {
+            return emptyList()
+        }
+        val result = mutableListOf<ContactInfo>()
+        val seenKeys = HashSet<String>()
+        val projection = arrayOf(
+            ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME_PRIMARY,
+            ContactsContract.CommonDataKinds.Phone.NUMBER,
+            ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI,
+            ContactsContract.CommonDataKinds.Phone.TYPE
+        )
+        runCatching {
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                projection,
+                null,
+                null,
+                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME_PRIMARY} COLLATE NOCASE ASC"
+            )?.use { cursor ->
+                val colId = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.CONTACT_ID)
+                val colName = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME_PRIMARY)
+                val colNumber = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                val colPhoto = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI)
+                val colType = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.TYPE)
+
+                while (cursor.moveToNext()) {
+                    val id = if (colId >= 0) cursor.getLong(colId) else 0L
+                    val name = if (colName >= 0) cursor.getString(colName).orEmpty() else ""
+                    val number = if (colNumber >= 0) cursor.getString(colNumber).orEmpty() else ""
+                    if (number.isBlank()) continue
+                    val normalized = PhoneNumberNormalizer.normalize(number)
+                    val dedupKey = "$id:${PhoneNumberNormalizer.matchingKey(normalized)}"
+                    if (!seenKeys.add(dedupKey)) continue
+
+                    val photo = if (colPhoto >= 0) cursor.getString(colPhoto) else null
+                    val type = if (colType >= 0) cursor.getInt(colType) else ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE
+                    val label = ContactsContract.CommonDataKinds.Phone.getTypeLabel(
+                        context.resources,
+                        type,
+                        null
+                    ).toString()
+
+                    result.add(
+                        ContactInfo(
+                            id = id,
+                            displayName = name.ifBlank { number },
+                            phoneNumber = number,
+                            normalizedNumber = normalized,
+                            photoUri = photo,
+                            label = label
+                        )
+                    )
+                }
+            }
+        }
+        return result
+    }
+}

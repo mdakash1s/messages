@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Secondary chat bubble -->
+    <path
+        android:fillColor="#93D2FF"
+        android:pathData="M45,30 L74,30 C77.31,30 80,32.69 80,36 L80,55 C80,58.31 77.31,61 74,61 L71,61 L75,67 L66,61 L45,61 C41.69,61 39,58.31 39,55 L39,36 C39,32.69 41.69,30 45,30 Z" />
+    <!-- Primary chat bubble -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,37 L66,37 C69.87,37 73,40.13 73,44 L73,63 C73,66.87 69.87,70 66,70 L37,70 L27,78 L27,44 C27,40.13 30.13,37 34,37 Z" />
+    <!-- Three message dots -->
+    <path
+        android:fillColor="#0F4C81"
+        android:pathData="M40,53.5 m-3,0 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0" />
+    <path
+        android:fillColor="#0F4C81"
+        android:pathData="M50,53.5 m-3,0 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0" />
+    <path
+        android:fillColor="#0F4C81"
+        android:pathData="M60,53.5 m-3,0 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0" />
+</vector>
