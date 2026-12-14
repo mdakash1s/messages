@@ -36,7 +36,9 @@ A privacy-first, offline-native Android SMS application built with **Kotlin**, *
 ./gradlew :app:assembleRelease
 ```
 
-The **Android Debug Build** GitHub Actions workflow runs the unit tests and builds the debug APK on pushes, pull requests, or when manually dispatched. Download the `messages-debug-apk` artifact from the completed workflow run.
+The **Android Debug APK** GitHub Actions workflow (`.github/workflows/android-debug.yml`) runs unit tests, decodes `debug.keystore.base64`, and builds `messages-debug-apk` on pushes, pull requests, or manual runs.
+
+The **Android Release APK** workflow (`.github/workflows/android-release.yml`) builds a minified, resource-shrunk signed release APK (`.apk`) and App Bundle (`.aab`) on `v*` tags or manual dispatch when `RELEASE_KEYSTORE_BASE64`, `STORE_PASSWORD`, and `KEY_PASSWORD` (key alias `upload`) are configured in **Settings → Secrets and variables → Actions**.
 
 ## Honest Platform Limitations
 
