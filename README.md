@@ -36,6 +36,8 @@ A privacy-first, offline-native Android SMS application built with **Kotlin**, *
 ./gradlew :app:assembleRelease
 ```
 
+The **Android Debug Build** GitHub Actions workflow runs the unit tests and builds the debug APK on pushes, pull requests, or when manually dispatched. Download the `messages-debug-apk` artifact from the completed workflow run.
+
 ## Honest Platform Limitations
 
 - **Default SMS Role**: On Android 4.4+, only the active Default SMS App can write incoming `SMS_DELIVER` rows, mark system SMS threads as read, delete system SMS messages, or restore SMS backups into the system provider.
