@@ -35,7 +35,7 @@ class UserPreferencesRepository(private val context: Context) : SettingsReposito
 
     override val preferences: Flow<UserPreferences> = context.messagesDataStore.data.map { prefs ->
         UserPreferences(
-            onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
+            onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: true,
             themeMode = prefs[Keys.THEME_MODE]?.let { name ->
                 runCatching { ThemeMode.valueOf(name) }.getOrNull()
             } ?: ThemeMode.SYSTEM,

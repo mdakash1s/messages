@@ -59,10 +59,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -262,7 +263,7 @@ fun InboxScreen(
                     !uiState.permissionState.isDefaultSmsApp &&
                     !uiState.bannerDismissedForSession
                 ) {
-                    item(key = "default_sms_banner") {
+                    item(key = "default_sms_banner", contentType = "banner") {
                         DefaultSmsBanner(
                             onSetDefaultClick = {
                                 PermissionAndRoleHelper.createRequestDefaultSmsIntent(context)?.let {
@@ -276,7 +277,7 @@ fun InboxScreen(
                 }
 
                 if (uiState.inboxConversations.isEmpty()) {
-                    item(key = "empty_inbox") {
+                    item(key = "empty_inbox", contentType = "empty_state") {
                         EmptyStateView(
                             title = "Your inbox is clear",
                             subtitle = "Start a new conversation or wait for incoming SMS on your SIM.",
@@ -287,7 +288,8 @@ fun InboxScreen(
                 } else {
                     items(
                         items = uiState.inboxConversations,
-                        key = { it.threadId }
+                        key = { it.threadId },
+                        contentType = { "conversation_row" }
                     ) { conversation ->
                         ConversationRowCard(
                             conversation = conversation,
@@ -314,7 +316,7 @@ fun InboxScreen(
                     }
                 }
 
-                item(key = "bottom_spacer") {
+                item(key = "bottom_spacer", contentType = "spacer") {
                     Spacer(modifier = Modifier.height(76.dp))
                 }
             }
@@ -366,6 +368,9 @@ fun ConversationRowCard(
         } else null
     }
     val hasUnread = conversation.unreadCount > 0
+    val formattedTime = remember(conversation.timestamp) {
+        DateTimeFormatter.formatConversationTime(context, conversation.timestamp)
+    }
 
     Surface(
         modifier = Modifier
@@ -423,7 +428,7 @@ fun ConversationRowCard(
                     }
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = DateTimeFormatter.formatConversationTime(context, conversation.timestamp),
+                        text = formattedTime,
                         style = MaterialTheme.typography.labelSmall,
                         color = if (hasUnread) MaterialTheme.colorScheme.primary
                         else MaterialTheme.colorScheme.onSurfaceVariant
@@ -532,6 +537,20 @@ fun ConversationRowCard(
     }
 }
 
+private val FabGlowShape = RoundedCornerShape(18.75.dp)
+private val FabBorderShape = RoundedCornerShape(17.25.dp)
+private val FabInnerShape = RoundedCornerShape(16.dp)
+private val RgbBorderColors = listOf(
+    Color(0xFFFF1744),
+    Color(0xFFFF9100),
+    Color(0xFFFFEA00),
+    Color(0xFF00E676),
+    Color(0xFF00E5FF),
+    Color(0xFF2979FF),
+    Color(0xFFD500F9),
+    Color(0xFFFF1744)
+)
+
 @Composable
 private fun RgbRotatingStartChatFab(
     onClick: () -> Unit,
@@ -539,7 +558,7 @@ private fun RgbRotatingStartChatFab(
     modifier: Modifier = Modifier
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "start_chat_rgb_transition")
-    val angle by infiniteTransition.animateFloat(
+    val angleState = infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(
@@ -549,48 +568,42 @@ private fun RgbRotatingStartChatFab(
         label = "start_chat_rgb_angle"
     )
 
-    val rgbBrush = remember {
-        Brush.sweepGradient(
-            colors = listOf(
-                Color(0xFFFF1744),
-                Color(0xFFFF9100),
-                Color(0xFFFFEA00),
-                Color(0xFF00E676),
-                Color(0xFF00E5FF),
-                Color(0xFF2979FF),
-                Color(0xFFD500F9),
-                Color(0xFFFF1744)
-            )
-        )
-    }
+    val rgbBrush = remember { Brush.sweepGradient(colors = RgbBorderColors) }
 
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(21.5.dp))
-            .drawBehind {
-                rotate(degrees = angle) {
-                    drawCircle(
-                        brush = rgbBrush,
-                        radius = size.maxDimension,
-                        alpha = 0.24f
-                    )
+            .graphicsLayer { }
+            .clip(FabGlowShape)
+            .drawWithCache {
+                val radius = size.maxDimension
+                onDrawBehind {
+                    rotate(degrees = angleState.value) {
+                        drawCircle(
+                            brush = rgbBrush,
+                            radius = radius,
+                            alpha = 0.18f
+                        )
+                    }
                 }
             }
-            .padding(3.dp)
-            .clip(RoundedCornerShape(18.5.dp))
-            .drawBehind {
-                rotate(degrees = angle) {
-                    drawCircle(
-                        brush = rgbBrush,
-                        radius = size.maxDimension
-                    )
+            .padding(1.5.dp)
+            .clip(FabBorderShape)
+            .drawWithCache {
+                val radius = size.maxDimension
+                onDrawBehind {
+                    rotate(degrees = angleState.value) {
+                        drawCircle(
+                            brush = rgbBrush,
+                            radius = radius
+                        )
+                    }
                 }
             }
-            .padding(2.5.dp)
+            .padding(1.25.dp)
     ) {
         ExtendedFloatingActionButton(
             onClick = onClick,
-            shape = RoundedCornerShape(16.dp),
+            shape = FabInnerShape,
             elevation = FloatingActionButtonDefaults.elevation(
                 defaultElevation = 0.dp,
                 pressedElevation = 0.dp,

@@ -19,6 +19,7 @@ import com.messages.app.domain.model.ThemeMode
 import com.messages.app.domain.model.UserPreferences
 import com.messages.app.domain.repository.SettingsRepository
 import com.messages.app.domain.repository.SmsRepository
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -29,6 +30,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class MainUiState(
     val isLoading: Boolean = true,
@@ -52,11 +54,15 @@ class MainViewModel(
     private val settingsRepository: SettingsRepository
 ) : AndroidViewModel(application) {
 
-    private val _permissionState = MutableStateFlow(PermissionAndRoleHelper.snapshot(application))
+    private val _permissionState = MutableStateFlow(AppPermissionState())
     private val _selectedSimFilter = MutableStateFlow<Int?>(null)
     private val _selectedThreadIds = MutableStateFlow<Set<Long>>(emptySet())
     private val _bannerDismissed = MutableStateFlow(false)
-    private val _activeSims = MutableStateFlow(smsRepository.getActiveSims())
+    private val _activeSims = MutableStateFlow<List<SimInfo>>(emptyList())
+
+    init {
+        refreshPermissionsAndSims()
+    }
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val events: SharedFlow<String> = _events.asSharedFlow()
@@ -124,9 +130,14 @@ class MainViewModel(
     )
 
     fun refreshPermissionsAndSims() {
-        val ctx = getApplication<Application>()
-        _permissionState.value = PermissionAndRoleHelper.snapshot(ctx)
-        _activeSims.value = smsRepository.getActiveSims()
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val (perms, sims) = withContext(Dispatchers.IO) {
+                PermissionAndRoleHelper.snapshot(ctx) to smsRepository.getActiveSims()
+            }
+            _permissionState.value = perms
+            _activeSims.value = sims
+        }
     }
 
     fun dismissDefaultBannerForSession() {

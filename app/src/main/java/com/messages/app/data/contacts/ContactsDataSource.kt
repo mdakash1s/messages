@@ -22,7 +22,12 @@ import kotlinx.coroutines.withContext
 
 class ContactsDataSource(private val context: Context) : ContactsRepository {
 
-    private val avatarCache = LruCache<String, Bitmap>(64)
+    private val avatarCache = LruCache<String, Bitmap>(128)
+
+    fun getCachedAvatarBitmap(photoUri: String?): Bitmap? {
+        if (photoUri.isNullOrBlank()) return null
+        return avatarCache.get(photoUri)
+    }
 
     override fun observeContacts(): Flow<List<ContactInfo>> = callbackFlow {
         val initial = loadAllContacts()
@@ -106,8 +111,24 @@ class ContactsDataSource(private val context: Context) : ContactsRepository {
         if (photoUri.isNullOrBlank()) return@withContext null
         avatarCache.get(photoUri)?.let { return@withContext it }
         runCatching {
-            context.contentResolver.openInputStream(Uri.parse(photoUri))?.use { stream ->
-                BitmapFactory.decodeStream(stream)
+            val parsedUri = Uri.parse(photoUri)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(parsedUri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, bounds)
+            }
+            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+            var sampleSize = 1
+            if (maxDim > 160) {
+                while ((maxDim / sampleSize) > 160) {
+                    sampleSize *= 2
+                }
+            }
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            context.contentResolver.openInputStream(parsedUri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, decodeOpts)
             }
         }.getOrNull()?.also { bitmap ->
             avatarCache.put(photoUri, bitmap)

@@ -126,22 +126,21 @@ fun MessagesApp(
         ) {
             NavHost(
                 navController = navController,
-                startDestination = MessagesRoutes.SPLASH
+                startDestination = MessagesRoutes.INBOX
             ) {
                 // 1. Splash
                 composable(MessagesRoutes.SPLASH) {
                     SplashScreen(
-                        onboardingCompleted = uiState.preferences.onboardingCompleted,
-                        onNavigateNext = { dest ->
-                            val route = if (dest == "onboarding") MessagesRoutes.ONBOARDING else MessagesRoutes.INBOX
-                            navController.navigate(route) {
+                        onboardingCompleted = true,
+                        onNavigateNext = {
+                            navController.navigate(MessagesRoutes.INBOX) {
                                 popUpTo(MessagesRoutes.SPLASH) { inclusive = true }
                             }
                         }
                     )
                 }
 
-                // 2. Onboarding
+                // 2. Onboarding (kept only for explicit route compatibility; never auto-shown)
                 composable(MessagesRoutes.ONBOARDING) {
                     OnboardingScreen(
                         onContinue = {

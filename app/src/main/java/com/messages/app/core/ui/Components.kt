@@ -33,8 +33,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,6 +52,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.messages.app.di.MessagesServiceLocator
+import java.text.DateFormat as JavaDateFormat
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -73,14 +77,26 @@ fun ContactAvatar(
     isSelected: Boolean = false
 ) {
     val context = LocalContext.current
-    val bitmap by produceState<Bitmap?>(initialValue = null, key1 = photoUri) {
-        value = if (!photoUri.isNullOrBlank()) {
-            MessagesServiceLocator.getContainer(context).contactsDataSource.loadAvatarBitmap(photoUri)
-        } else null
+    val contactsDataSource = remember(context) {
+        MessagesServiceLocator.getContainer(context).contactsDataSource
+    }
+    var bitmap by remember(photoUri) {
+        mutableStateOf(contactsDataSource.getCachedAvatarBitmap(photoUri))
     }
 
-    val initial = nameOrAddress.trim().firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString() ?: "?"
-    val bgColor = AVATAR_PALETTE[abs(nameOrAddress.hashCode()) % AVATAR_PALETTE.size]
+    LaunchedEffect(photoUri) {
+        if (!photoUri.isNullOrBlank() && bitmap == null) {
+            bitmap = contactsDataSource.loadAvatarBitmap(photoUri)
+        }
+    }
+
+    val imageBitmap = remember(bitmap) { bitmap?.asImageBitmap() }
+    val initial = remember(nameOrAddress) {
+        nameOrAddress.trim().firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString() ?: "?"
+    }
+    val bgColor = remember(nameOrAddress) {
+        AVATAR_PALETTE[abs(nameOrAddress.hashCode()) % AVATAR_PALETTE.size]
+    }
 
     Box(
         modifier = Modifier
@@ -96,9 +112,9 @@ fun ContactAvatar(
                 tint = MaterialTheme.colorScheme.onPrimary,
                 modifier = Modifier.size(size * 0.6f)
             )
-        } else if (bitmap != null) {
+        } else if (imageBitmap != null) {
             Image(
-                bitmap = bitmap!!.asImageBitmap(),
+                bitmap = imageBitmap,
                 contentDescription = "Contact avatar for $nameOrAddress",
                 modifier = Modifier.size(size),
                 contentScale = ContentScale.Crop
@@ -298,49 +314,129 @@ fun OtpQuickCopyPill(
 }
 
 object DateTimeFormatter {
+    private data class DayBounds(
+        val todayStart: Long,
+        val yesterdayStart: Long,
+        val tomorrowStart: Long,
+        val yearStart: Long
+    )
+
+    private class FormatterHolder(
+        val localeTag: String,
+        val is24Hour: Boolean,
+        val timeFormat: JavaDateFormat,
+        val monthDayFormat: SimpleDateFormat,
+        val monthDayYearShortFormat: SimpleDateFormat,
+        val weekdayMonthDayFormat: SimpleDateFormat,
+        val monthDayYearLongFormat: SimpleDateFormat,
+        val fullDateFormat: SimpleDateFormat
+    )
+
+    @Volatile
+    private var cachedBounds: DayBounds? = null
+
+    private val threadLocalHolder = ThreadLocal<FormatterHolder>()
+
+    private fun getDayBounds(): DayBounds {
+        val now = System.currentTimeMillis()
+        val existing = cachedBounds
+        if (existing != null && now >= existing.todayStart && now < existing.tomorrowStart) {
+            return existing
+        }
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = now
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val todayStart = cal.timeInMillis
+        cal.add(Calendar.DAY_OF_YEAR, -1)
+        val yesterdayStart = cal.timeInMillis
+        cal.add(Calendar.DAY_OF_YEAR, 2)
+        val tomorrowStart = cal.timeInMillis
+        cal.timeInMillis = now
+        cal.set(Calendar.MONTH, Calendar.JANUARY)
+        cal.set(Calendar.DAY_OF_MONTH, 1)
+        cal.set(Calendar.HOUR_OF_DAY, 0)
+        cal.set(Calendar.MINUTE, 0)
+        cal.set(Calendar.SECOND, 0)
+        cal.set(Calendar.MILLISECOND, 0)
+        val yearStart = cal.timeInMillis
+
+        return DayBounds(
+            todayStart = todayStart,
+            yesterdayStart = yesterdayStart,
+            tomorrowStart = tomorrowStart,
+            yearStart = yearStart
+        ).also { cachedBounds = it }
+    }
+
+    private fun getHolder(context: Context?): FormatterHolder {
+        val locale = Locale.getDefault()
+        val localeTag = locale.toLanguageTag()
+        val is24Hour = context?.let { DateFormat.is24HourFormat(it) } ?: false
+        val existing = threadLocalHolder.get()
+        if (existing != null &&
+            existing.localeTag == localeTag &&
+            (context == null || existing.is24Hour == is24Hour)
+        ) {
+            return existing
+        }
+        val timeFmt = if (context != null) {
+            DateFormat.getTimeFormat(context)
+        } else {
+            SimpleDateFormat("h:mm a", locale)
+        }
+        return FormatterHolder(
+            localeTag = localeTag,
+            is24Hour = is24Hour,
+            timeFormat = timeFmt,
+            monthDayFormat = SimpleDateFormat("MMM d", locale),
+            monthDayYearShortFormat = SimpleDateFormat("MMM d, yy", locale),
+            weekdayMonthDayFormat = SimpleDateFormat("EEEE, MMM d", locale),
+            monthDayYearLongFormat = SimpleDateFormat("MMM d, yyyy", locale),
+            fullDateFormat = SimpleDateFormat("EEE, MMM d, yyyy", locale)
+        ).also { threadLocalHolder.set(it) }
+    }
+
     fun formatConversationTime(context: Context, timestamp: Long): String {
         if (timestamp <= 0L) return ""
-        val cal = Calendar.getInstance()
-        val msgCal = Calendar.getInstance().apply { timeInMillis = timestamp }
+        val bounds = getDayBounds()
+        val holder = getHolder(context)
         return when {
-            cal.get(Calendar.YEAR) == msgCal.get(Calendar.YEAR) &&
-                cal.get(Calendar.DAY_OF_YEAR) == msgCal.get(Calendar.DAY_OF_YEAR) -> {
-                DateFormat.getTimeFormat(context).format(Date(timestamp))
-            }
-            cal.get(Calendar.YEAR) == msgCal.get(Calendar.YEAR) &&
-                cal.get(Calendar.DAY_OF_YEAR) - msgCal.get(Calendar.DAY_OF_YEAR) == 1 -> {
+            timestamp >= bounds.todayStart && timestamp < bounds.tomorrowStart ->
+                holder.timeFormat.format(Date(timestamp))
+            timestamp >= bounds.yesterdayStart && timestamp < bounds.todayStart ->
                 "Yesterday"
-            }
-            cal.get(Calendar.YEAR) == msgCal.get(Calendar.YEAR) -> {
-                SimpleDateFormat("MMM d", Locale.getDefault()).format(Date(timestamp))
-            }
-            else -> {
-                SimpleDateFormat("MMM d, yy", Locale.getDefault()).format(Date(timestamp))
-            }
+            timestamp >= bounds.yearStart && timestamp < bounds.tomorrowStart ->
+                holder.monthDayFormat.format(Date(timestamp))
+            else ->
+                holder.monthDayYearShortFormat.format(Date(timestamp))
         }
     }
 
     fun formatMessageTime(context: Context, timestamp: Long): String =
-        DateFormat.getTimeFormat(context).format(Date(timestamp))
+        getHolder(context).timeFormat.format(Date(timestamp))
 
     fun formatDateSeparator(timestamp: Long): String {
-        val now = Calendar.getInstance()
-        val target = Calendar.getInstance().apply { timeInMillis = timestamp }
+        val bounds = getDayBounds()
+        val holder = getHolder(null)
         return when {
-            now.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
-                now.get(Calendar.DAY_OF_YEAR) == target.get(Calendar.DAY_OF_YEAR) -> "Today"
-            now.get(Calendar.YEAR) == target.get(Calendar.YEAR) &&
-                now.get(Calendar.DAY_OF_YEAR) - target.get(Calendar.DAY_OF_YEAR) == 1 -> "Yesterday"
-            now.get(Calendar.YEAR) == target.get(Calendar.YEAR) ->
-                SimpleDateFormat("EEEE, MMM d", Locale.getDefault()).format(Date(timestamp))
+            timestamp >= bounds.todayStart && timestamp < bounds.tomorrowStart -> "Today"
+            timestamp >= bounds.yesterdayStart && timestamp < bounds.todayStart -> "Yesterday"
+            timestamp >= bounds.yearStart && timestamp < bounds.tomorrowStart ->
+                holder.weekdayMonthDayFormat.format(Date(timestamp))
             else ->
-                SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(timestamp))
+                holder.monthDayYearLongFormat.format(Date(timestamp))
         }
     }
 
     fun formatFullDateTime(context: Context, timestamp: Long): String {
-        val dateStr = SimpleDateFormat("EEE, MMM d, yyyy", Locale.getDefault()).format(Date(timestamp))
-        val timeStr = DateFormat.getTimeFormat(context).format(Date(timestamp))
+        val holder = getHolder(context)
+        val date = Date(timestamp)
+        val dateStr = holder.fullDateFormat.format(date)
+        val timeStr = holder.timeFormat.format(date)
         return "$dateStr · $timeStr"
     }
 }

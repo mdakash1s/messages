@@ -63,7 +63,7 @@ enum class NotificationPrivacy(val label: String, val description: String) {
 }
 
 data class UserPreferences(
-    val onboardingCompleted: Boolean = false,
+    val onboardingCompleted: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColorEnabled: Boolean = true,
     val accentPalette: AccentPalette = AccentPalette.COBALT_BLUE,

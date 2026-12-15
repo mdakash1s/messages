@@ -19,6 +19,7 @@ import com.messages.app.domain.repository.ContactsRepository
 import com.messages.app.domain.repository.SettingsRepository
 import com.messages.app.domain.repository.SmsRepository
 import com.messages.app.service.SmsNotificationHelper
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -29,6 +30,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class ConversationUiState(
     val threadId: Long = -1L,
@@ -58,6 +60,8 @@ class ConversationViewModel(
 
     private val _threadId = MutableStateFlow(initialThreadId)
     private val _contact = MutableStateFlow<ContactInfo?>(null)
+    private val _activeSims = MutableStateFlow<List<SimInfo>>(emptyList())
+    private val _isDefaultSmsApp = MutableStateFlow(false)
     private val _draftText = MutableStateFlow("")
     private val _selectedSimSubId = MutableStateFlow(-1)
     private val _isSending = MutableStateFlow(false)
@@ -70,18 +74,23 @@ class ConversationViewModel(
 
     init {
         viewModelScope.launch {
+            val (sims, isDefault) = withContext(Dispatchers.IO) {
+                smsRepository.getActiveSims() to PermissionAndRoleHelper.isDefaultSmsApp(application)
+            }
+            _activeSims.value = sims
+            _isDefaultSmsApp.value = isDefault
+
             if (initialThreadId <= 0L && address.isNotBlank()) {
                 _threadId.value = smsRepository.getOrCreateThreadId(address)
             }
             _contact.value = contactsRepository.lookupContactByAddress(address)
             val prefs = settingsRepository.preferences.first()
-            val sims = smsRepository.getActiveSims()
             _selectedSimSubId.value = when {
                 prefs.defaultSimSubscriptionId > 0 -> prefs.defaultSimSubscriptionId
                 sims.isNotEmpty() -> sims.first().subscriptionId
                 else -> -1
             }
-            if (_threadId.value > 0L && PermissionAndRoleHelper.isDefaultSmsApp(application)) {
+            if (_threadId.value > 0L && isDefault) {
                 smsRepository.markThreadAsRead(_threadId.value)
                 SmsNotificationHelper.cancelThreadNotification(application, _threadId.value)
             }
@@ -98,7 +107,9 @@ class ConversationViewModel(
         _searchQuery,
         _isSearchActive,
         _selectedMessageIds,
-        smsRepository.observeBlockedNumbers()
+        smsRepository.observeBlockedNumbers(),
+        _activeSims,
+        _isDefaultSmsApp
     ) { values ->
         val tid = values[0] as Long
         val contactInfo = values[1] as ContactInfo?
@@ -113,8 +124,10 @@ class ConversationViewModel(
         val selectedIds = values[8] as Set<Long>
         @Suppress("UNCHECKED_CAST")
         val blocked = values[9] as List<BlockedNumber>
+        @Suppress("UNCHECKED_CAST")
+        val sims = values[10] as List<SimInfo>
+        val isDefault = values[11] as Boolean
 
-        val sims = smsRepository.getActiveSims()
         val isBlocked = blocked.any {
             PhoneNumberNormalizer.areSameAddress(
                 it.normalizedNumber,
@@ -132,7 +145,7 @@ class ConversationViewModel(
             draftText = draft,
             segmentInfo = SmsSegmentCalculator.calculate(draft),
             isSending = sending,
-            isDefaultSmsApp = PermissionAndRoleHelper.isDefaultSmsApp(getApplication()),
+            isDefaultSmsApp = isDefault,
             searchQuery = query,
             isSearchActive = searchActive,
             selectedMessageIds = selectedIds,

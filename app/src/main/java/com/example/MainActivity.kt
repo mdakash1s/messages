@@ -1,7 +1,9 @@
 package com.example
 
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.view.Display
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -16,6 +18,7 @@ import com.messages.app.presentation.DeepLinkLaunchTarget
 import com.messages.app.presentation.MessagesApp
 import com.messages.app.presentation.main.MainViewModel
 import com.messages.app.service.SmsNotificationHelper
+import kotlin.math.abs
 
 class MainActivity : ComponentActivity() {
 
@@ -25,6 +28,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        configurePreferredRefreshRate()
         SmsNotificationHelper.ensureChannels(this)
 
         val container = MessagesServiceLocator.getContainer(applicationContext)
@@ -51,10 +55,50 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            configurePreferredRefreshRate()
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         parseIncomingIntent(intent)
+    }
+
+    private fun configurePreferredRefreshRate() {
+        runCatching {
+            val currentDisplay: Display? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            }
+            val activeMode = currentDisplay?.mode ?: return
+            val supportedModes = currentDisplay.supportedModes ?: return
+            if (supportedModes.isEmpty()) return
+
+            val sameResolutionModes = supportedModes.filter {
+                it.physicalWidth == activeMode.physicalWidth &&
+                    it.physicalHeight == activeMode.physicalHeight
+            }.ifEmpty { supportedModes.toList() }
+
+            val targetMode = sameResolutionModes
+                .filter { it.refreshRate >= 89.5f }
+                .minByOrNull { abs(it.refreshRate - 90f) }
+                ?: return
+
+            val attrs = window.attributes
+            if (attrs.preferredDisplayModeId != targetMode.modeId ||
+                attrs.preferredRefreshRate != targetMode.refreshRate
+            ) {
+                attrs.preferredDisplayModeId = targetMode.modeId
+                attrs.preferredRefreshRate = targetMode.refreshRate
+                window.attributes = attrs
+            }
+        }
     }
 
     private fun parseIncomingIntent(intent: Intent?) {

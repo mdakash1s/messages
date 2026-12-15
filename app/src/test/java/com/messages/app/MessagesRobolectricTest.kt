@@ -338,4 +338,15 @@ class MessagesRobolectricTest {
         composeRule.onNodeWithTag("settings_spam_blocked").assertIsDisplayed()
         composeRule.onNodeWithText("Permissions").assertDoesNotExist()
     }
+
+    @Test
+    fun `app skips recurring onboarding and launches directly without crash`() {
+        assertTrue(com.messages.app.domain.model.UserPreferences().onboardingCompleted)
+        val controller = org.robolectric.Robolectric.buildActivity(com.example.MainActivity::class.java)
+            .create()
+            .start()
+            .resume()
+        val activity = controller.get()
+        assertFalse(activity.isFinishing)
+    }
 }

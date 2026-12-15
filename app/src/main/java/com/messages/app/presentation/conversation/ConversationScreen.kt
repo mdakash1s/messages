@@ -23,7 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -90,6 +90,25 @@ import com.messages.app.domain.model.SmsMessage
 import com.messages.app.presentation.scheduled.ScheduleDateTimeDialog
 import kotlinx.coroutines.launch
 
+private data class MessageUiItem(
+    val message: SmsMessage,
+    val dateHeader: String?
+)
+
+private val IncomingBubbleShape = RoundedCornerShape(
+    topStart = 6.dp,
+    topEnd = 20.dp,
+    bottomEnd = 20.dp,
+    bottomStart = 20.dp
+)
+private val OutgoingBubbleShape = RoundedCornerShape(
+    topStart = 20.dp,
+    topEnd = 6.dp,
+    bottomEnd = 20.dp,
+    bottomStart = 20.dp
+)
+private val DateSeparatorShape = RoundedCornerShape(12.dp)
+
 /**
  * Screen 6: Conversation Screen
  */
@@ -124,29 +143,53 @@ fun ConversationScreen(
     var simMenuExpanded by remember { mutableStateOf(false) }
     var showScheduleDialog by remember { mutableStateOf(false) }
     var showDeleteThreadDialog by remember { mutableStateOf(false) }
+    var didInitialScroll by remember(uiState.threadId, uiState.address) { mutableStateOf(false) }
+    var prevMessageCount by remember(uiState.threadId, uiState.address) { mutableStateOf(0) }
 
-    val visibleMessages = remember(uiState.messages, uiState.isSearchActive, uiState.searchQuery) {
-        if (uiState.isSearchActive && uiState.searchQuery.isNotBlank()) {
+    val messageUiItems = remember(uiState.messages, uiState.isSearchActive, uiState.searchQuery) {
+        val filtered = if (uiState.isSearchActive && uiState.searchQuery.isNotBlank()) {
             uiState.messages.filter {
                 it.body.contains(uiState.searchQuery, ignoreCase = true)
             }
         } else {
             uiState.messages
         }
+        var lastDateLabel: String? = null
+        filtered.map { msg ->
+            val dateLabel = DateTimeFormatter.formatDateSeparator(msg.timestamp)
+            val header = if (dateLabel != lastDateLabel) {
+                lastDateLabel = dateLabel
+                dateLabel
+            } else {
+                null
+            }
+            MessageUiItem(message = msg, dateHeader = header)
+        }
     }
 
     val showScrollToBottom by remember {
         derivedStateOf {
-            val total = visibleMessages.size
+            val total = messageUiItems.size
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
             total > 4 && lastVisible < total - 2
         }
     }
 
-    LaunchedEffect(visibleMessages.size) {
-        if (visibleMessages.isNotEmpty() && !uiState.isSearchActive) {
-            listState.scrollToItem(visibleMessages.lastIndex)
+    LaunchedEffect(messageUiItems.size, uiState.isSearchActive) {
+        val count = messageUiItems.size
+        if (count > 0 && !uiState.isSearchActive) {
+            if (!didInitialScroll) {
+                listState.scrollToItem(count - 1)
+                didInitialScroll = true
+            } else if (count > prevMessageCount) {
+                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                val lastMsg = messageUiItems.last().message
+                if (lastVisible >= prevMessageCount - 3 || !lastMsg.isIncoming) {
+                    listState.animateScrollToItem(count - 1)
+                }
+            }
         }
+        prevMessageCount = count
     }
 
     val selectedMessages = remember(uiState.messages, uiState.selectedMessageIds) {
@@ -485,7 +528,7 @@ fun ConversationScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            if (visibleMessages.isEmpty()) {
+            if (messageUiItems.isEmpty()) {
                 EmptyStateView(
                     title = if (uiState.isSearchActive) "No matching messages" else "Say hello",
                     subtitle = if (uiState.isSearchActive) {
@@ -503,17 +546,14 @@ fun ConversationScreen(
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    itemsIndexed(
-                        items = visibleMessages,
-                        key = { _, msg -> msg.id }
-                    ) { index, message ->
-                        val prev = visibleMessages.getOrNull(index - 1)
-                        val showDateHeader = prev == null ||
-                            DateTimeFormatter.formatDateSeparator(prev.timestamp) !=
-                            DateTimeFormatter.formatDateSeparator(message.timestamp)
-
-                        if (showDateHeader) {
-                            DateSeparatorChip(DateTimeFormatter.formatDateSeparator(message.timestamp))
+                    items(
+                        items = messageUiItems,
+                        key = { it.message.id },
+                        contentType = { "message_bubble" }
+                    ) { item ->
+                        val message = item.message
+                        if (item.dateHeader != null) {
+                            DateSeparatorChip(item.dateHeader)
                         }
 
                         MessageBubbleItem(
@@ -548,8 +588,8 @@ fun ConversationScreen(
                 SmallFloatingActionButton(
                     onClick = {
                         scope.launch {
-                            if (visibleMessages.isNotEmpty()) {
-                                listState.animateScrollToItem(visibleMessages.lastIndex)
+                            if (messageUiItems.isNotEmpty()) {
+                                listState.animateScrollToItem(messageUiItems.lastIndex)
                             }
                         }
                     },
@@ -603,7 +643,7 @@ private fun DateSeparatorChip(label: String) {
         contentAlignment = Alignment.Center
     ) {
         Surface(
-            shape = RoundedCornerShape(12.dp),
+            shape = DateSeparatorShape,
             color = MaterialTheme.colorScheme.surfaceContainerHigh
         ) {
             Text(
@@ -635,6 +675,9 @@ private fun MessageBubbleItem(
             sims.firstOrNull { it.subscriptionId == message.subscriptionId }?.slotLabel
         } else null
     }
+    val formattedTime = remember(message.timestamp) {
+        DateTimeFormatter.formatMessageTime(context, message.timestamp)
+    }
 
     val bubbleColor = when {
         isSelected -> MaterialTheme.colorScheme.tertiaryContainer
@@ -648,11 +691,7 @@ private fun MessageBubbleItem(
         message.deliveryStatus == DeliveryStatus.FAILED -> MaterialTheme.colorScheme.onErrorContainer
         else -> MaterialTheme.colorScheme.onPrimary
     }
-    val bubbleShape = if (isIncoming) {
-        RoundedCornerShape(topStart = 6.dp, topEnd = 20.dp, bottomEnd = 20.dp, bottomStart = 20.dp)
-    } else {
-        RoundedCornerShape(topStart = 20.dp, topEnd = 6.dp, bottomEnd = 20.dp, bottomStart = 20.dp)
-    }
+    val bubbleShape = if (isIncoming) IncomingBubbleShape else OutgoingBubbleShape
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -701,7 +740,7 @@ private fun MessageBubbleItem(
                 Text("·", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Text(
-                text = DateTimeFormatter.formatMessageTime(context, message.timestamp),
+                text = formattedTime,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.clickable(onClick = onOpenDetails)
