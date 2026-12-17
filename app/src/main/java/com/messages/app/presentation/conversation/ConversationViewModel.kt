@@ -12,9 +12,11 @@ import com.messages.app.core.permissions.PermissionAndRoleHelper
 import com.messages.app.di.AppContainer
 import com.messages.app.domain.model.BlockedNumber
 import com.messages.app.domain.model.ContactInfo
+import com.messages.app.domain.model.DEFAULT_QUICK_REPLIES
 import com.messages.app.domain.model.ScheduledSms
 import com.messages.app.domain.model.SimInfo
 import com.messages.app.domain.model.SmsMessage
+import com.messages.app.domain.model.UserPreferences
 import com.messages.app.domain.repository.ContactsRepository
 import com.messages.app.domain.repository.SettingsRepository
 import com.messages.app.domain.repository.SmsRepository
@@ -46,7 +48,9 @@ data class ConversationUiState(
     val searchQuery: String = "",
     val isSearchActive: Boolean = false,
     val selectedMessageIds: Set<Long> = emptySet(),
-    val isBlocked: Boolean = false
+    val isBlocked: Boolean = false,
+    val chatFontScale: Float = 1.0f,
+    val quickReplyTemplates: List<String> = DEFAULT_QUICK_REPLIES
 )
 
 class ConversationViewModel(
@@ -109,7 +113,8 @@ class ConversationViewModel(
         _selectedMessageIds,
         smsRepository.observeBlockedNumbers(),
         _activeSims,
-        _isDefaultSmsApp
+        _isDefaultSmsApp,
+        settingsRepository.preferences
     ) { values ->
         val tid = values[0] as Long
         val contactInfo = values[1] as ContactInfo?
@@ -127,6 +132,7 @@ class ConversationViewModel(
         @Suppress("UNCHECKED_CAST")
         val sims = values[10] as List<SimInfo>
         val isDefault = values[11] as Boolean
+        val prefs = values[12] as UserPreferences
 
         val isBlocked = blocked.any {
             PhoneNumberNormalizer.areSameAddress(
@@ -149,7 +155,9 @@ class ConversationViewModel(
             searchQuery = query,
             isSearchActive = searchActive,
             selectedMessageIds = selectedIds,
-            isBlocked = isBlocked
+            isBlocked = isBlocked,
+            chatFontScale = prefs.chatFontScale,
+            quickReplyTemplates = prefs.quickReplyTemplates
         )
     }.stateIn(
         scope = viewModelScope,
@@ -159,6 +167,33 @@ class ConversationViewModel(
 
     fun updateDraft(text: String) {
         _draftText.value = text
+    }
+
+    fun appendToDraft(snippet: String, addSpaceIfNeeded: Boolean = false) {
+        val current = _draftText.value
+        _draftText.value = when {
+            current.isEmpty() -> snippet
+            addSpaceIfNeeded && !current.last().isWhitespace() -> "$current $snippet"
+            else -> "$current$snippet"
+        }
+    }
+
+    fun addQuickReplyTemplate(template: String) {
+        val trimmed = template.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            val current = settingsRepository.preferences.first().quickReplyTemplates
+            if (trimmed !in current) {
+                settingsRepository.setQuickReplyTemplates(current + trimmed)
+            }
+        }
+    }
+
+    fun removeQuickReplyTemplate(template: String) {
+        viewModelScope.launch {
+            val current = settingsRepository.preferences.first().quickReplyTemplates
+            settingsRepository.setQuickReplyTemplates(current.filterNot { it == template })
+        }
     }
 
     fun selectSim(subscriptionId: Int) {

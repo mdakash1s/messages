@@ -18,11 +18,21 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class ContactsDataSource(private val context: Context) : ContactsRepository {
 
     private val avatarCache = LruCache<String, Bitmap>(128)
+
+    @Volatile
+    private var cachedContacts: List<ContactInfo>? = null
+
+    @Volatile
+    private var cachedByMatchingKey: Map<String, ContactInfo> = emptyMap()
+
+    @Volatile
+    private var cachedPermissionGranted: Boolean = false
 
     fun getCachedAvatarBitmap(photoUri: String?): Bitmap? {
         if (photoUri.isNullOrBlank()) return null
@@ -35,7 +45,10 @@ class ContactsDataSource(private val context: Context) : ContactsRepository {
 
         val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean) {
-                trySend(loadAllContactsSync())
+                launch(Dispatchers.IO) {
+                    cachedContacts = null
+                    trySend(loadAllContactsSync(forceRefresh = true))
+                }
             }
         }
         if (PermissionAndRoleHelper.hasContactsPermission(context)) {
@@ -53,7 +66,7 @@ class ContactsDataSource(private val context: Context) : ContactsRepository {
     }.flowOn(Dispatchers.IO)
 
     override suspend fun searchContacts(query: String): List<ContactInfo> = withContext(Dispatchers.IO) {
-        val all = loadAllContactsSync()
+        val all = loadAllContactsSync(forceRefresh = false)
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return@withContext all
         val normalizedQuery = PhoneNumberNormalizer.matchingKey(trimmed)
@@ -69,6 +82,11 @@ class ContactsDataSource(private val context: Context) : ContactsRepository {
         if (!PermissionAndRoleHelper.hasContactsPermission(context) || address.isBlank()) {
             return@withContext null
         }
+        val matchKey = PhoneNumberNormalizer.matchingKey(address)
+        if (matchKey.isNotEmpty()) {
+            cachedByMatchingKey[matchKey]?.let { return@withContext it }
+        }
+
         val uri = Uri.withAppendedPath(
             ContactsContract.PhoneLookup.CONTENT_FILTER_URI,
             Uri.encode(address)
@@ -104,7 +122,7 @@ class ContactsDataSource(private val context: Context) : ContactsRepository {
     }
 
     suspend fun loadAllContacts(): List<ContactInfo> = withContext(Dispatchers.IO) {
-        loadAllContactsSync()
+        loadAllContactsSync(forceRefresh = false)
     }
 
     suspend fun loadAvatarBitmap(photoUri: String?): Bitmap? = withContext(Dispatchers.IO) {
@@ -135,11 +153,22 @@ class ContactsDataSource(private val context: Context) : ContactsRepository {
         }
     }
 
-    private fun loadAllContactsSync(): List<ContactInfo> {
-        if (!PermissionAndRoleHelper.hasContactsPermission(context)) {
+    @Synchronized
+    private fun loadAllContactsSync(forceRefresh: Boolean): List<ContactInfo> {
+        val hasPerm = PermissionAndRoleHelper.hasContactsPermission(context)
+        if (!hasPerm) {
+            cachedPermissionGranted = false
+            cachedContacts = emptyList()
+            cachedByMatchingKey = emptyMap()
             return emptyList()
         }
+        val existing = cachedContacts
+        if (!forceRefresh && existing != null && cachedPermissionGranted) {
+            return existing
+        }
+
         val result = mutableListOf<ContactInfo>()
+        val byKey = HashMap<String, ContactInfo>()
         val seenKeys = HashSet<String>()
         val projection = arrayOf(
             ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
@@ -168,7 +197,8 @@ class ContactsDataSource(private val context: Context) : ContactsRepository {
                     val number = if (colNumber >= 0) cursor.getString(colNumber).orEmpty() else ""
                     if (number.isBlank()) continue
                     val normalized = PhoneNumberNormalizer.normalize(number)
-                    val dedupKey = "$id:${PhoneNumberNormalizer.matchingKey(normalized)}"
+                    val matchingKey = PhoneNumberNormalizer.matchingKey(normalized)
+                    val dedupKey = "$id:$matchingKey"
                     if (!seenKeys.add(dedupKey)) continue
 
                     val photo = if (colPhoto >= 0) cursor.getString(colPhoto) else null
@@ -179,19 +209,24 @@ class ContactsDataSource(private val context: Context) : ContactsRepository {
                         null
                     ).toString()
 
-                    result.add(
-                        ContactInfo(
-                            id = id,
-                            displayName = name.ifBlank { number },
-                            phoneNumber = number,
-                            normalizedNumber = normalized,
-                            photoUri = photo,
-                            label = label
-                        )
+                    val info = ContactInfo(
+                        id = id,
+                        displayName = name.ifBlank { number },
+                        phoneNumber = number,
+                        normalizedNumber = normalized,
+                        photoUri = photo,
+                        label = label
                     )
+                    result.add(info)
+                    if (matchingKey.isNotEmpty() && !byKey.containsKey(matchingKey)) {
+                        byKey[matchingKey] = info
+                    }
                 }
             }
         }
+        cachedPermissionGranted = true
+        cachedContacts = result
+        cachedByMatchingKey = byKey
         return result
     }
 }

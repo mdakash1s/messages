@@ -23,6 +23,7 @@ interface SmsRepository {
     fun observeSpamRules(): Flow<List<SpamRule>>
     fun observeScheduledMessages(): Flow<List<ScheduledSms>>
     fun getActiveSims(): List<SimInfo>
+    fun refreshConversations() {}
 
     suspend fun searchConversationsAndMessages(query: String): Pair<List<Conversation>, List<SmsMessage>>
     suspend fun sendSms(address: String, body: String, subscriptionId: Int = -1): Result<Long>
@@ -63,14 +64,21 @@ interface ContactsRepository {
 
 interface SettingsRepository {
     val preferences: Flow<UserPreferences>
+    fun getCachedPreferences(): UserPreferences = UserPreferences()
     suspend fun setOnboardingCompleted(completed: Boolean)
     suspend fun setThemeMode(mode: ThemeMode)
     suspend fun setDynamicColorEnabled(enabled: Boolean)
+    suspend fun setAmoledBlackEnabled(enabled: Boolean)
     suspend fun setAccentPalette(palette: AccentPalette)
+    suspend fun setChatFontScale(scale: Float)
     suspend fun setDefaultSimSubscriptionId(subscriptionId: Int)
     suspend fun setNotificationsEnabled(enabled: Boolean)
     suspend fun setNotificationPrivacy(privacy: NotificationPrivacy)
     suspend fun setDeliveryReportsEnabled(enabled: Boolean)
     suspend fun setSpamFilterEnabled(enabled: Boolean)
     suspend fun setOtpAutoHighlightEnabled(enabled: Boolean)
+    suspend fun setAppLockEnabled(enabled: Boolean)
+    suspend fun setAppLockTimeoutSeconds(seconds: Int)
+    suspend fun setAppPin(hash: String?, salt: String?)
+    suspend fun setQuickReplyTemplates(templates: List<String>)
 }

@@ -4,24 +4,34 @@ import android.Manifest
 import android.app.Application
 import android.content.Context
 import android.provider.Telephony
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.messages.app.core.common.AppLockHelper
 import com.messages.app.core.common.BackupDocument
 import com.messages.app.core.common.BackupMessageRecord
 import com.messages.app.core.common.SmsBackupCrypto
 import com.messages.app.core.common.SmsBackupSerializer
 import com.messages.app.core.permissions.PermissionAndRoleHelper
+import com.messages.app.core.ui.MessageLinkParser
+import com.messages.app.core.ui.MessageLinkType
 import com.messages.app.core.ui.MessagesTheme
+import com.messages.app.data.database.CachedConversationEntity
 import com.messages.app.data.database.ConversationStateEntity
 import com.messages.app.data.database.MessagesDatabase
 import com.messages.app.data.database.ScheduledSmsEntity
+import com.messages.app.data.repository.UserPreferencesRepository
 import com.messages.app.data.sms.SimInfoProvider
 import com.messages.app.data.sms.SystemSmsDataSource
+import com.messages.app.di.MessagesServiceLocator
 import com.messages.app.domain.model.BlockedNumber
 import com.messages.app.domain.model.Conversation
 import com.messages.app.domain.model.DeliveryStatus
@@ -30,11 +40,15 @@ import com.messages.app.domain.model.ScheduledSms
 import com.messages.app.domain.model.ScheduledSmsStatus
 import com.messages.app.domain.model.SmsMessage
 import com.messages.app.domain.model.SpamRule
+import com.messages.app.domain.model.UserPreferences
 import com.messages.app.presentation.conversation.ConversationScreen
 import com.messages.app.presentation.conversation.ConversationUiState
 import com.messages.app.presentation.inbox.InboxScreen
+import com.messages.app.presentation.lock.AppLockScreen
 import com.messages.app.presentation.main.MainUiState
+import com.messages.app.presentation.main.MainViewModel
 import com.messages.app.presentation.settings.SettingsScreen
+import com.messages.app.presentation.settings.ThemeSettingsScreen
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -337,6 +351,7 @@ class MessagesRobolectricTest {
         composeRule.onNodeWithTag("settings_scheduled").assertIsDisplayed()
         composeRule.onNodeWithTag("settings_spam_blocked").assertIsDisplayed()
         composeRule.onNodeWithText("Permissions").assertDoesNotExist()
+        composeRule.onNodeWithText("About Messages").assertDoesNotExist()
     }
 
     @Test
@@ -348,5 +363,213 @@ class MessagesRobolectricTest {
             .resume()
         val activity = controller.get()
         assertFalse(activity.isFinishing)
+    }
+
+    @Test
+    fun `app lock helper hashes and verifies 4 digit pin securely`() {
+        val (hash, salt) = AppLockHelper.hashPin("4829")
+        assertTrue(AppLockHelper.verifyPin("4829", hash, salt))
+        assertFalse(AppLockHelper.verifyPin("0000", hash, salt))
+        assertFalse(AppLockHelper.verifyPin("", hash, salt))
+    }
+
+    @Test
+    fun `message link parser extracts url, email, phone, and otp without matching dates`() {
+        val text = "OTP 739104 valid on 2026-12-15. Visit www.example.com/help, mail support@example.com or call +1 555-234-5678."
+        val tokens = MessageLinkParser.extractLinks(text, detectedOtp = "739104")
+
+        val otp = tokens.firstOrNull { it.type == MessageLinkType.OTP }
+        val url = tokens.firstOrNull { it.type == MessageLinkType.URL }
+        val email = tokens.firstOrNull { it.type == MessageLinkType.EMAIL }
+        val phone = tokens.firstOrNull { it.type == MessageLinkType.PHONE }
+
+        assertEquals("739104", otp?.resolvedTarget)
+        assertEquals("https://www.example.com/help", url?.resolvedTarget)
+        assertEquals("mailto:support@example.com", email?.resolvedTarget)
+        assertEquals("tel:+15552345678", phone?.resolvedTarget)
+        assertFalse(tokens.any { it.value.contains("2026-12-15") })
+    }
+
+    @Test
+    fun `theme settings screen renders amoled toggle and font size slider`() {
+        var amoledToggled = false
+        composeRule.setContent {
+            MessagesTheme(dynamicColor = false) {
+                ThemeSettingsScreen(
+                    preferences = UserPreferences(amoledBlackEnabled = false, chatFontScale = 1.0f),
+                    onThemeModeChange = {},
+                    onDynamicColorChange = {},
+                    onAccentChange = {},
+                    onBack = {},
+                    onAmoledBlackChange = { amoledToggled = it },
+                    onChatFontScaleChange = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("amoled_black_switch")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.waitForIdle()
+        assertTrue(amoledToggled)
+        composeRule.onNodeWithTag("chat_font_size_slider")
+            .performScrollTo()
+            .assertIsDisplayed()
+    }
+
+    @Test
+    fun `app lock screen verifies 4 digit pin via keypad`() {
+        var unlocked = false
+        composeRule.setContent {
+            MessagesTheme(dynamicColor = false) {
+                AppLockScreen(
+                    canUseBiometric = false,
+                    hasCustomPin = true,
+                    onTriggerBiometric = {},
+                    onVerifyPin = { pin ->
+                        val ok = pin == "1234"
+                        if (ok) unlocked = true
+                        ok
+                    },
+                    onFallbackUnlock = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("pin_key_1").performClick()
+        composeRule.onNodeWithTag("pin_key_2").performClick()
+        composeRule.onNodeWithTag("pin_key_3").performClick()
+        composeRule.onNodeWithTag("pin_key_4").performClick()
+        composeRule.waitForIdle()
+        assertTrue(unlocked)
+    }
+
+    @Test
+    fun `conversation quick reply tray opens and inserts template`() {
+        var drafted by androidx.compose.runtime.mutableStateOf("")
+        composeRule.setContent {
+            MessagesTheme(dynamicColor = false) {
+                ConversationScreen(
+                    uiState = ConversationUiState(
+                        threadId = 9L,
+                        address = "+15550001111",
+                        draftText = drafted
+                    ),
+                    onBack = {},
+                    onDraftChange = { drafted = it },
+                    onSend = {},
+                    onScheduleDraft = {},
+                    onSelectSim = {},
+                    onRetryMessage = {},
+                    onDeleteMessage = {},
+                    onDeleteSelectedMessages = {},
+                    onDeleteConversation = {},
+                    onArchiveConversation = {},
+                    onReportSpamAndBlock = {},
+                    onToggleBlock = {},
+                    onToggleSearch = {},
+                    onSearchQueryChange = {},
+                    onToggleSelectMessage = {},
+                    onClearMessageSelection = {},
+                    onOpenMessageDetails = {},
+                    onShowToast = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("composer_quick_replies_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("quick_reply_emoji_tray").assertIsDisplayed()
+        composeRule.onNodeWithTag("quick_reply_chip_0")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.waitForIdle()
+        assertTrue("Expected drafted to be non-empty but was '$drafted'", drafted.isNotEmpty())
+    }
+
+    @Test
+    fun `cached conversation dao persists and atomically replaces cached threads`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, MessagesDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val first = CachedConversationEntity(
+                threadId = 100L,
+                address = "+15550101010",
+                normalizedAddress = "+15550101010",
+                contactName = "Alice",
+                contactPhotoUri = null,
+                snippet = "Cached hello",
+                timestamp = 2000L,
+                unreadCount = 1,
+                messageCount = 3,
+                isArchived = false,
+                isPinned = true,
+                isSpam = false,
+                isBlocked = false,
+                lastSubscriptionId = 1,
+                detectedOtp = null
+            )
+            db.cachedConversationDao().replaceAll(listOf(first))
+            assertEquals(1, db.cachedConversationDao().getAll().size)
+            assertEquals("Cached hello", db.cachedConversationDao().getAll().first().snippet)
+
+            val replacement = first.copy(threadId = 101L, snippet = "Updated thread")
+            db.cachedConversationDao().replaceAll(listOf(replacement))
+            val updated = db.cachedConversationDao().getAll()
+            assertEquals(1, updated.size)
+            assertEquals(101L, updated.first().threadId)
+            assertEquals("Updated thread", updated.first().snippet)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `startup preferences cache and MainViewModel lock lifecycle handle re-entry without black lock trap`() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val prefsRepo = UserPreferencesRepository(app)
+        val (hash, salt) = AppLockHelper.hashPin("2468")
+        prefsRepo.setAppPin(hash, salt)
+        prefsRepo.setAppLockEnabled(true)
+        prefsRepo.setAmoledBlackEnabled(true)
+
+        val cached = prefsRepo.getCachedPreferences()
+        assertTrue(cached.appLockEnabled)
+        assertTrue(cached.amoledBlackEnabled)
+        assertTrue(cached.hasAppPin)
+
+        val container = MessagesServiceLocator.getContainer(app)
+        val vm = MainViewModel(app, container.smsRepository, prefsRepo)
+
+        // Starts locked synchronously without blank screen wait
+        assertTrue(vm.isPreferencesLoaded.value)
+        assertTrue(vm.isAppLocked.value)
+
+        // Simulated system biometric prompt background/foreground cycle must NOT break unlock
+        vm.setSystemAuthInProgress(true)
+        vm.onAppBackgrounded()
+        vm.unlockApp()
+        assertFalse(vm.isAppLocked.value)
+
+        // Normal background -> foreground locks again immediately when timeout is 0
+        vm.onAppBackgrounded()
+        vm.onAppForegrounded()
+        assertTrue(vm.isAppLocked.value)
+
+        // Custom PIN unlocks immediately
+        assertFalse(vm.unlockWithPin("0000"))
+        assertTrue(vm.isAppLocked.value)
+        assertTrue(vm.unlockWithPin("2468"))
+        assertFalse(vm.isAppLocked.value)
+
+        prefsRepo.setAppLockEnabled(false)
+        prefsRepo.setAppPin(null, null)
     }
 }

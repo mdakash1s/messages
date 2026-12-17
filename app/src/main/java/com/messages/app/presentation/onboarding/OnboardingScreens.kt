@@ -124,12 +124,6 @@ fun SplashScreen(
                 style = MaterialTheme.typography.headlineMedium,
                 color = MaterialTheme.colorScheme.onSurface
             )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "Private, fast, offline-first SMS",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
     }
 }
@@ -237,11 +231,6 @@ fun OnboardingScreen(
                                 text = "Messages",
                                 style = MaterialTheme.typography.headlineSmall,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                            Text(
-                                text = "Offline · Dual-SIM · Private",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
                             )
                         }
                     }
@@ -415,9 +404,9 @@ fun DefaultSmsRoleScreen(
                                 )
                                 Text(
                                     text = if (isDefaultSmsApp) {
-                                        "Incoming texts, delivery tracking, mark-as-read, and message deletion are active."
+                                        "Incoming texts, delivery status, and message management are active."
                                     } else {
-                                        "Android restricts receiving, deleting, and marking system SMS read to the active default SMS app."
+                                        "Set Messages as your default app to receive and manage texts."
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -429,12 +418,12 @@ fun DefaultSmsRoleScreen(
 
                 Spacer(modifier = Modifier.height(20.dp))
 
-                Text("What the Default SMS Role enables:", style = MaterialTheme.typography.titleSmall)
+                Text("What this enables:", style = MaterialTheme.typography.titleSmall)
                 Spacer(modifier = Modifier.height(8.dp))
-                RoleBullet("Receive and store incoming SMS via SMS_DELIVER")
-                RoleBullet("Write sent/delivered/failed records to Android's SMS Provider")
-                RoleBullet("Mark threads as read and delete individual messages or conversations")
-                RoleBullet("Respond to incoming calls with quick SMS (Headless quick reply)")
+                RoleBullet("Receive incoming text messages")
+                RoleBullet("Track sent and delivered messages")
+                RoleBullet("Mark messages as read and delete conversations")
+                RoleBullet("Reply to incoming calls with a quick message")
 
                 AnimatedVisibility(visible = wasDeclined && !isDefaultSmsApp, enter = fadeIn()) {
                     Card(
@@ -461,7 +450,7 @@ fun DefaultSmsRoleScreen(
                         onClick = {
                             val intent = PermissionAndRoleHelper.createRequestDefaultSmsIntent(context)
                             if (intent != null) {
-                                roleLauncher.launch(intent)
+                                runCatching { roleLauncher.launch(intent) }
                             }
                         },
                         modifier = Modifier

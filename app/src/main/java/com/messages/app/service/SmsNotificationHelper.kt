@@ -1,15 +1,18 @@
 package com.messages.app.service
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
 import androidx.core.app.RemoteInput
+import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.messages.app.core.permissions.PermissionAndRoleHelper
@@ -28,27 +31,28 @@ object SmsNotificationHelper {
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        runCatching {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            val messagesChannel = NotificationChannel(
+                CHANNEL_MESSAGES,
+                context.getString(R.string.notification_channel_messages_name),
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = context.getString(R.string.notification_channel_messages_desc)
+                enableLights(true)
+                enableVibration(true)
+            }
 
-        val messagesChannel = NotificationChannel(
-            CHANNEL_MESSAGES,
-            context.getString(R.string.notification_channel_messages_name),
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = context.getString(R.string.notification_channel_messages_desc)
-            enableLights(true)
-            enableVibration(true)
+            val scheduledChannel = NotificationChannel(
+                CHANNEL_SCHEDULED,
+                context.getString(R.string.notification_channel_scheduled_name),
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = context.getString(R.string.notification_channel_scheduled_desc)
+            }
+
+            manager.createNotificationChannels(listOf(messagesChannel, scheduledChannel))
         }
-
-        val scheduledChannel = NotificationChannel(
-            CHANNEL_SCHEDULED,
-            context.getString(R.string.notification_channel_scheduled_name),
-            NotificationManager.IMPORTANCE_DEFAULT
-        ).apply {
-            description = context.getString(R.string.notification_channel_scheduled_desc)
-        }
-
-        manager.createNotificationChannels(listOf(messagesChannel, scheduledChannel))
     }
 
     fun showIncomingSmsNotification(
@@ -179,8 +183,14 @@ object SmsNotificationHelper {
             builder.addAction(0, "Delete", deletePending)
         }
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+
         val manager = NotificationManagerCompat.from(context)
-        runCatching {
+        try {
             manager.notify(notificationId, builder.build())
 
             val summary = NotificationCompat.Builder(context, CHANNEL_MESSAGES)
@@ -192,6 +202,7 @@ object SmsNotificationHelper {
                 .setAutoCancel(true)
                 .build()
             manager.notify(SUMMARY_NOTIFICATION_ID, summary)
+        } catch (_: SecurityException) {
         }
     }
 
@@ -202,7 +213,11 @@ object SmsNotificationHelper {
         success: Boolean,
         errorMessage: String?
     ) {
-        if (!PermissionAndRoleHelper.hasNotificationPermission(context)) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
         ensureChannels(context)
         val notificationId = 70_000 + (scheduledId and 0xFFFF).toInt()
         val builder = NotificationCompat.Builder(context, CHANNEL_SCHEDULED)
@@ -215,8 +230,9 @@ object SmsNotificationHelper {
             )
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-        runCatching {
+        try {
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+        } catch (_: SecurityException) {
         }
     }
 

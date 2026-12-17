@@ -1,17 +1,32 @@
 package com.messages.app.presentation
 
 import android.Manifest
+import android.app.Activity
 import android.app.Application
+import android.content.Context
+import android.content.ContextWrapper
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -19,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -31,6 +47,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.messages.app.core.common.AppLockHelper
 import com.messages.app.core.navigation.MessagesRoutes
 import com.messages.app.di.MessagesServiceLocator
 import com.messages.app.presentation.archive.ArchivedScreen
@@ -41,6 +58,7 @@ import com.messages.app.presentation.conversation.ConversationScreen
 import com.messages.app.presentation.conversation.ConversationViewModel
 import com.messages.app.presentation.conversation.MessageDetailsScreen
 import com.messages.app.presentation.inbox.InboxScreen
+import com.messages.app.presentation.lock.AppLockScreen
 import com.messages.app.presentation.main.MainViewModel
 import com.messages.app.presentation.onboarding.DefaultSmsRoleScreen
 import com.messages.app.presentation.onboarding.OnboardingScreen
@@ -78,13 +96,17 @@ fun MessagesApp(
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val uiState by mainViewModel.uiState.collectAsStateWithLifecycle()
+    val isAppLocked by mainViewModel.isAppLocked.collectAsStateWithLifecycle()
 
-    // Refresh permission and default SMS status whenever the app resumes
+    // Refresh permission/SIM status and enforce App Lock foreground/background timeout
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                mainViewModel.refreshPermissionsAndSims()
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> mainViewModel.refreshPermissionsAndSims()
+                Lifecycle.Event.ON_START -> mainViewModel.onAppForegrounded()
+                Lifecycle.Event.ON_STOP -> mainViewModel.onAppBackgrounded()
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -115,19 +137,36 @@ fun MessagesApp(
         mainViewModel.refreshPermissionsAndSims()
     }
 
-    Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        contentWindowInsets = WindowInsets(0, 0, 0, 0)
-    ) { outerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(outerPadding)
-        ) {
-            NavHost(
-                navController = navController,
-                startDestination = MessagesRoutes.INBOX
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            contentWindowInsets = WindowInsets(0, 0, 0, 0)
+        ) { outerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(outerPadding)
             ) {
+                NavHost(
+                    navController = navController,
+                    startDestination = MessagesRoutes.INBOX,
+                    enterTransition = {
+                        slideInHorizontally(animationSpec = tween(220)) { it / 4 } +
+                            fadeIn(animationSpec = tween(220))
+                    },
+                    exitTransition = {
+                        slideOutHorizontally(animationSpec = tween(220)) { -it / 8 } +
+                            fadeOut(animationSpec = tween(180))
+                    },
+                    popEnterTransition = {
+                        slideInHorizontally(animationSpec = tween(220)) { -it / 8 } +
+                            fadeIn(animationSpec = tween(220))
+                    },
+                    popExitTransition = {
+                        slideOutHorizontally(animationSpec = tween(220)) { it / 4 } +
+                            fadeOut(animationSpec = tween(180))
+                    }
+                ) {
                 // 1. Splash
                 composable(MessagesRoutes.SPLASH) {
                     SplashScreen(
@@ -191,7 +230,20 @@ fun MessagesApp(
                             mainViewModel.archiveSelected(uiState.inboxConversations, true)
                         },
                         onDeleteSelected = { mainViewModel.deleteSelectedConversations() },
-                        onArchiveConversation = { mainViewModel.archiveConversation(it, true) },
+                        onArchiveConversation = { conv ->
+                            mainViewModel.archiveConversation(conv, archived = true, emitEvent = false)
+                            scope.launch {
+                                snackbarHostState.currentSnackbarData?.dismiss()
+                                val result = snackbarHostState.showSnackbar(
+                                    message = "Archived conversation",
+                                    actionLabel = "Undo",
+                                    duration = SnackbarDuration.Short
+                                )
+                                if (result == SnackbarResult.ActionPerformed) {
+                                    mainViewModel.archiveConversation(conv, archived = false, emitEvent = false)
+                                }
+                            }
+                        },
                         onPinConversation = { mainViewModel.pinConversation(it, !it.isPinned) },
                         onMarkRead = { mainViewModel.markConversationAsRead(it) },
                         onReportSpam = {
@@ -256,7 +308,10 @@ fun MessagesApp(
                         },
                         onShowToast = { msg ->
                             scope.launch { snackbarHostState.showSnackbar(msg) }
-                        }
+                        },
+                        onAppendDraft = convViewModel::appendToDraft,
+                        onAddQuickReply = convViewModel::addQuickReplyTemplate,
+                        onRemoveQuickReply = convViewModel::removeQuickReplyTemplate
                     )
                 }
 
@@ -413,7 +468,14 @@ fun MessagesApp(
                         onOpenAbout = { navController.navigate(MessagesRoutes.SETTINGS_ABOUT) },
                         onToggleSpamFilter = mainViewModel::setSpamFilterEnabled,
                         onToggleOtpHighlight = mainViewModel::setOtpAutoHighlightEnabled,
-                        onBack = { navController.popBackStack() }
+                        onBack = { navController.popBackStack() },
+                        onToggleAppLock = mainViewModel::setAppLockEnabled,
+                        onAppLockTimeoutChange = mainViewModel::setAppLockTimeoutSeconds,
+                        onSetAppPin = mainViewModel::setCustomPin,
+                        onClearAppPin = mainViewModel::clearCustomPin,
+                        onShowMessage = { msg ->
+                            scope.launch { snackbarHostState.showSnackbar(msg) }
+                        }
                     )
                 }
 
@@ -424,7 +486,9 @@ fun MessagesApp(
                         onThemeModeChange = mainViewModel::setThemeMode,
                         onDynamicColorChange = mainViewModel::setDynamicColorEnabled,
                         onAccentChange = mainViewModel::setAccentPalette,
-                        onBack = { navController.popBackStack() }
+                        onBack = { navController.popBackStack() },
+                        onAmoledBlackChange = mainViewModel::setAmoledBlackEnabled,
+                        onChatFontScaleChange = mainViewModel::setChatFontScale
                     )
                 }
 
@@ -464,11 +528,58 @@ fun MessagesApp(
                     )
                 }
 
-                // 19. About Screen
-                composable(MessagesRoutes.SETTINGS_ABOUT) {
-                    AboutScreen(onBack = { navController.popBackStack() })
+                    // 19. About Screen
+                    composable(MessagesRoutes.SETTINGS_ABOUT) {
+                        AboutScreen(onBack = { navController.popBackStack() })
+                    }
                 }
             }
         }
+
+        AnimatedVisibility(
+            visible = isAppLocked,
+            enter = EnterTransition.None,
+            exit = fadeOut(tween(150))
+        ) {
+            val fragmentActivity = remember(context) { context.findFragmentActivity() }
+            BackHandler(enabled = isAppLocked) {
+                (fragmentActivity ?: (context as? Activity))?.moveTaskToBack(true)
+            }
+            val hasCustomPin = uiState.preferences.hasAppPin
+            val canBiometric = remember(context, hasCustomPin) {
+                if (hasCustomPin) {
+                    AppLockHelper.canUseBiometric(context)
+                } else {
+                    AppLockHelper.canUseDeviceBiometricOrCredential(context)
+                }
+            }
+            AppLockScreen(
+                canUseBiometric = canBiometric && fragmentActivity != null,
+                hasCustomPin = hasCustomPin,
+                onTriggerBiometric = {
+                    if (fragmentActivity != null) {
+                        mainViewModel.setSystemAuthInProgress(true)
+                        AppLockHelper.authenticate(
+                            activity = fragmentActivity,
+                            allowDeviceCredential = !hasCustomPin,
+                            onSuccess = { mainViewModel.unlockApp() },
+                            onCancel = { mainViewModel.setSystemAuthInProgress(false) },
+                            onError = { msg ->
+                                mainViewModel.setSystemAuthInProgress(false)
+                                scope.launch { snackbarHostState.showSnackbar(msg) }
+                            }
+                        )
+                    }
+                },
+                onVerifyPin = { pin -> mainViewModel.unlockWithPin(pin) },
+                onFallbackUnlock = { mainViewModel.unlockApp() }
+            )
+        }
     }
+}
+
+private tailrec fun Context.findFragmentActivity(): FragmentActivity? = when (this) {
+    is FragmentActivity -> this
+    is ContextWrapper -> baseContext.findFragmentActivity()
+    else -> null
 }

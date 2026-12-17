@@ -5,12 +5,14 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.messages.app.core.common.AppLockHelper
 import com.messages.app.core.permissions.AppPermissionState
 import com.messages.app.core.permissions.PermissionAndRoleHelper
 import com.messages.app.di.AppContainer
 import com.messages.app.domain.model.AccentPalette
 import com.messages.app.domain.model.BlockedNumber
 import com.messages.app.domain.model.Conversation
+import com.messages.app.domain.model.DEFAULT_QUICK_REPLIES
 import com.messages.app.domain.model.NotificationPrivacy
 import com.messages.app.domain.model.ScheduledSms
 import com.messages.app.domain.model.SimInfo
@@ -28,9 +30,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class MainUiState(
     val isLoading: Boolean = true,
@@ -54,21 +58,44 @@ class MainViewModel(
     private val settingsRepository: SettingsRepository
 ) : AndroidViewModel(application) {
 
-    private val _permissionState = MutableStateFlow(AppPermissionState())
+    private val cachedInitialPrefs = settingsRepository.getCachedPreferences()
+
+    private val _permissionState = MutableStateFlow(PermissionAndRoleHelper.snapshot(application))
     private val _selectedSimFilter = MutableStateFlow<Int?>(null)
     private val _selectedThreadIds = MutableStateFlow<Set<Long>>(emptySet())
     private val _bannerDismissed = MutableStateFlow(false)
     private val _activeSims = MutableStateFlow<List<SimInfo>>(emptyList())
 
+    private val _isPreferencesLoaded = MutableStateFlow(true)
+    val isPreferencesLoaded: StateFlow<Boolean> = _isPreferencesLoaded.asStateFlow()
+
+    private val _isAppLocked = MutableStateFlow(cachedInitialPrefs.appLockEnabled)
+    val isAppLocked: StateFlow<Boolean> = _isAppLocked.asStateFlow()
+
+    private var lastBackgroundedAtMillis: Long = 0L
+    private var unlockedInSession: Boolean = false
+    private var systemAuthInProgress: Boolean = false
+
+    val preferences: StateFlow<UserPreferences> = settingsRepository.preferences
+        .stateIn(viewModelScope, SharingStarted.Eagerly, cachedInitialPrefs)
+
     init {
         refreshPermissionsAndSims()
+        viewModelScope.launch {
+            val initialPrefs = runCatching {
+                withTimeoutOrNull(1_500L) {
+                    settingsRepository.preferences.first()
+                }
+            }.getOrNull()
+            if (initialPrefs != null && !unlockedInSession) {
+                _isAppLocked.value = initialPrefs.appLockEnabled
+            }
+            _isPreferencesLoaded.value = true
+        }
     }
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val events: SharedFlow<String> = _events.asSharedFlow()
-
-    val preferences: StateFlow<UserPreferences> = settingsRepository.preferences
-        .stateIn(viewModelScope, SharingStarted.Eagerly, UserPreferences())
 
     val permissionState: StateFlow<AppPermissionState> = _permissionState.asStateFlow()
 
@@ -125,18 +152,24 @@ class MainViewModel(
         )
     }.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = MainUiState()
+        started = SharingStarted.Eagerly,
+        initialValue = MainUiState(isLoading = true, preferences = cachedInitialPrefs)
     )
 
     fun refreshPermissionsAndSims() {
         viewModelScope.launch {
+            val prevPerms = _permissionState.value
             val ctx = getApplication<Application>()
             val (perms, sims) = withContext(Dispatchers.IO) {
                 PermissionAndRoleHelper.snapshot(ctx) to smsRepository.getActiveSims()
             }
             _permissionState.value = perms
             _activeSims.value = sims
+            if ((!prevPerms.hasCoreSmsPermissions && perms.hasCoreSmsPermissions) ||
+                (!prevPerms.hasReadContacts && perms.hasReadContacts)
+            ) {
+                smsRepository.refreshConversations()
+            }
         }
     }
 
@@ -180,10 +213,12 @@ class MainViewModel(
         }
     }
 
-    fun archiveConversation(conversation: Conversation, archived: Boolean) {
+    fun archiveConversation(conversation: Conversation, archived: Boolean, emitEvent: Boolean = true) {
         viewModelScope.launch {
             smsRepository.setArchived(conversation.threadId, conversation.address, archived)
-            _events.tryEmit(if (archived) "Archived conversation" else "Moved to inbox")
+            if (emitEvent) {
+                _events.tryEmit(if (archived) "Archived conversation" else "Moved to inbox")
+            }
         }
     }
 
@@ -296,8 +331,16 @@ class MainViewModel(
         viewModelScope.launch { settingsRepository.setDynamicColorEnabled(enabled) }
     }
 
+    fun setAmoledBlackEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setAmoledBlackEnabled(enabled) }
+    }
+
     fun setAccentPalette(palette: AccentPalette) {
         viewModelScope.launch { settingsRepository.setAccentPalette(palette) }
+    }
+
+    fun setChatFontScale(scale: Float) {
+        viewModelScope.launch { settingsRepository.setChatFontScale(scale) }
     }
 
     fun setDefaultSimSubscriptionId(subId: Int) {
@@ -322,6 +365,107 @@ class MainViewModel(
 
     fun setOtpAutoHighlightEnabled(enabled: Boolean) {
         viewModelScope.launch { settingsRepository.setOtpAutoHighlightEnabled(enabled) }
+    }
+
+    fun setAppLockEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setAppLockEnabled(enabled)
+            if (!enabled) {
+                _isAppLocked.value = false
+                systemAuthInProgress = false
+                lastBackgroundedAtMillis = 0L
+            }
+        }
+    }
+
+    fun setAppLockTimeoutSeconds(seconds: Int) {
+        viewModelScope.launch { settingsRepository.setAppLockTimeoutSeconds(seconds) }
+    }
+
+    fun setCustomPin(pin: String) {
+        if (pin.length < 4) return
+        viewModelScope.launch {
+            val (hash, salt) = AppLockHelper.hashPin(pin)
+            settingsRepository.setAppPin(hash, salt)
+            _events.tryEmit("App PIN saved")
+        }
+    }
+
+    fun clearCustomPin() {
+        viewModelScope.launch {
+            settingsRepository.setAppPin(null, null)
+            _events.tryEmit("Custom PIN removed")
+        }
+    }
+
+    fun setSystemAuthInProgress(active: Boolean) {
+        systemAuthInProgress = active
+    }
+
+    fun unlockApp() {
+        _isAppLocked.value = false
+        unlockedInSession = true
+        systemAuthInProgress = false
+        lastBackgroundedAtMillis = 0L
+    }
+
+    fun unlockWithPin(pin: String): Boolean {
+        val prefs = preferences.value
+        val valid = AppLockHelper.verifyPin(pin, prefs.appPinHash, prefs.appPinSalt)
+        if (valid) {
+            unlockApp()
+        }
+        return valid
+    }
+
+    fun onAppBackgrounded() {
+        if (systemAuthInProgress || _isAppLocked.value) return
+        if (preferences.value.appLockEnabled) {
+            lastBackgroundedAtMillis = System.currentTimeMillis()
+        }
+    }
+
+    fun onAppForegrounded() {
+        if (systemAuthInProgress) return
+        val prefs = preferences.value
+        if (!prefs.appLockEnabled) {
+            _isAppLocked.value = false
+            lastBackgroundedAtMillis = 0L
+            return
+        }
+        val bgAt = lastBackgroundedAtMillis
+        if (bgAt > 0L) {
+            val elapsedMs = System.currentTimeMillis() - bgAt
+            val timeoutMs = prefs.appLockTimeoutSeconds * 1000L
+            if (elapsedMs >= timeoutMs) {
+                _isAppLocked.value = true
+            }
+            lastBackgroundedAtMillis = 0L
+        }
+    }
+
+    fun addQuickReplyTemplate(template: String) {
+        val trimmed = template.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            val current = preferences.value.quickReplyTemplates
+            if (trimmed !in current) {
+                settingsRepository.setQuickReplyTemplates(current + trimmed)
+            }
+        }
+    }
+
+    fun removeQuickReplyTemplate(template: String) {
+        viewModelScope.launch {
+            val updated = preferences.value.quickReplyTemplates.filterNot { it == template }
+            settingsRepository.setQuickReplyTemplates(updated)
+        }
+    }
+
+    fun resetQuickReplyTemplates() {
+        viewModelScope.launch {
+            settingsRepository.setQuickReplyTemplates(DEFAULT_QUICK_REPLIES)
+        }
     }
 
     class Factory(

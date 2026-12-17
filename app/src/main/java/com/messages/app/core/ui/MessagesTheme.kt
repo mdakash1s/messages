@@ -15,18 +15,31 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.R
 import com.messages.app.domain.model.AccentPalette
 import com.messages.app.domain.model.ThemeMode
 
-val DisplayFontFamily = FontFamily.SansSerif
+val DisplayFontFamily = FontFamily(
+    Font(R.font.plus_jakarta_sans, FontWeight.Normal),
+    Font(R.font.plus_jakarta_sans, FontWeight.SemiBold),
+    Font(R.font.plus_jakarta_sans, FontWeight.Bold)
+)
 
-val BodyFontFamily = FontFamily.SansSerif
+val BodyFontFamily = FontFamily(
+    Font(R.font.inter, FontWeight.Normal),
+    Font(R.font.inter, FontWeight.Medium),
+    Font(R.font.inter, FontWeight.SemiBold)
+)
 
-val MonoFontFamily = FontFamily.Monospace
+val MonoFontFamily = FontFamily(
+    Font(R.font.jetbrains_mono, FontWeight.Normal),
+    Font(R.font.jetbrains_mono, FontWeight.Medium)
+)
 
 val MessagesTypography = Typography(
     displaySmall = TextStyle(
@@ -253,10 +266,22 @@ private fun darkSchemeForPalette(palette: AccentPalette): ColorScheme = when (pa
     )
 }
 
+private fun ColorScheme.withAmoledBlack(): ColorScheme = copy(
+    background = Color.Black,
+    surface = Color.Black,
+    surfaceContainerLowest = Color.Black,
+    surfaceContainerLow = Color(0xFF0A0D12),
+    surfaceContainer = Color(0xFF11161F),
+    surfaceContainerHigh = Color(0xFF18202C),
+    surfaceContainerHighest = Color(0xFF212B3A),
+    surfaceVariant = Color(0xFF18202C)
+)
+
 @Composable
 fun MessagesTheme(
     themeMode: ThemeMode = ThemeMode.SYSTEM,
     dynamicColor: Boolean = true,
+    amoledBlack: Boolean = false,
     accentPalette: AccentPalette = AccentPalette.COBALT_BLUE,
     content: @Composable () -> Unit
 ) {
@@ -266,7 +291,7 @@ fun MessagesTheme(
         ThemeMode.DARK -> true
     }
 
-    val colorScheme = when {
+    val baseScheme = when {
         dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
             val context = LocalContext.current
             if (isDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
@@ -274,6 +299,8 @@ fun MessagesTheme(
         isDark -> darkSchemeForPalette(accentPalette)
         else -> lightSchemeForPalette(accentPalette)
     }
+
+    val colorScheme = if (isDark && amoledBlack) baseScheme.withAmoledBlack() else baseScheme
 
     MaterialTheme(
         colorScheme = colorScheme,

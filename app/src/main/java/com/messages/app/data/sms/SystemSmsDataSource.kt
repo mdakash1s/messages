@@ -9,6 +9,8 @@ import android.content.Intent
 import android.database.ContentObserver
 import android.database.Cursor
 import android.net.Uri
+import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Telephony
@@ -20,7 +22,9 @@ import com.messages.app.domain.model.MessageBoxType
 import com.messages.app.domain.model.SmsMessage
 import com.messages.app.receiver.SmsStatusReceiver
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.callbackFlow
@@ -48,19 +52,32 @@ class SystemSmsDataSource(
     private val contentResolver: ContentResolver = context.contentResolver
     private val manualRefreshTrigger = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
 
+    @Volatile
+    private var supportsSubIdColumn: Boolean = true
+
     fun notifyLocalSmsChange() {
         manualRefreshTrigger.tryEmit(Unit)
     }
 
     fun observeSmsChanges(): Flow<Unit> = callbackFlow {
         trySend(Unit)
+        var pendingDebounceJob: Job? = null
+
+        val scheduleEmit = {
+            pendingDebounceJob?.cancel()
+            pendingDebounceJob = launch {
+                delay(120L)
+                trySend(Unit)
+            }
+        }
+
         val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean) {
-                trySend(Unit)
+                scheduleEmit()
             }
 
             override fun onChange(selfChange: Boolean, uri: Uri?) {
-                trySend(Unit)
+                scheduleEmit()
             }
         }
         runCatching {
@@ -70,12 +87,19 @@ class SystemSmsDataSource(
             manualRefreshTrigger.collect { trySend(Unit) }
         }
         awaitClose {
+            pendingDebounceJob?.cancel()
             refreshJob.cancel()
             runCatching { contentResolver.unregisterContentObserver(observer) }
         }
     }.flowOn(Dispatchers.IO)
 
-    suspend fun loadRawConversations(limitMessagesScan: Int = 5000): List<RawConversationSummary> =
+    suspend fun loadRecentRawConversations(limitMessagesScan: Int = 350): List<RawConversationSummary> =
+        loadRawConversations(limitMessagesScan = limitMessagesScan, useQueryLimit = true)
+
+    suspend fun loadRawConversations(
+        limitMessagesScan: Int = 5000,
+        useQueryLimit: Boolean = false
+    ): List<RawConversationSummary> =
         withContext(Dispatchers.IO) {
             if (!PermissionAndRoleHelper.hasCoreSmsPermissions(context) &&
                 !PermissionAndRoleHelper.isPermissionGranted(context, android.Manifest.permission.READ_SMS)
@@ -84,60 +108,55 @@ class SystemSmsDataSource(
             }
 
             val summaries = LinkedHashMap<Long, MutableConversationAcc>()
+            querySmsCursor(
+                projection = conversationScanProjection(),
+                fallbackProjection = CONVERSATION_SCAN_PROJECTION_BASE,
+                limit = if (useQueryLimit) limitMessagesScan else null
+            )?.use { cursor ->
+                val colThread = cursor.getColumnIndex(Telephony.Sms.THREAD_ID)
+                val colAddress = cursor.getColumnIndex(Telephony.Sms.ADDRESS)
+                val colBody = cursor.getColumnIndex(Telephony.Sms.BODY)
+                val colDate = cursor.getColumnIndex(Telephony.Sms.DATE)
+                val colRead = cursor.getColumnIndex(Telephony.Sms.READ)
+                val colType = cursor.getColumnIndex(Telephony.Sms.TYPE)
+                val colSubId = cursor.getColumnIndex("sub_id")
 
-            runCatching {
-                contentResolver.query(
-                    Telephony.Sms.CONTENT_URI,
-                    null,
-                    null,
-                    null,
-                    "${Telephony.Sms.DATE} DESC"
-                )?.use { cursor ->
-                    val colThread = cursor.getColumnIndex(Telephony.Sms.THREAD_ID)
-                    val colAddress = cursor.getColumnIndex(Telephony.Sms.ADDRESS)
-                    val colBody = cursor.getColumnIndex(Telephony.Sms.BODY)
-                    val colDate = cursor.getColumnIndex(Telephony.Sms.DATE)
-                    val colRead = cursor.getColumnIndex(Telephony.Sms.READ)
-                    val colType = cursor.getColumnIndex(Telephony.Sms.TYPE)
-                    val colSubId = cursor.getColumnIndex("sub_id")
+                var scanned = 0
+                while (cursor.moveToNext() && scanned < limitMessagesScan) {
+                    scanned++
+                    val threadId = if (colThread >= 0) cursor.getLong(colThread) else -1L
+                    if (threadId <= 0L) continue
 
-                    var scanned = 0
-                    while (cursor.moveToNext() && scanned < limitMessagesScan) {
-                        scanned++
-                        val threadId = if (colThread >= 0) cursor.getLong(colThread) else -1L
-                        if (threadId <= 0L) continue
+                    val address = if (colAddress >= 0) cursor.getString(colAddress).orEmpty() else ""
+                    val body = if (colBody >= 0) cursor.getString(colBody).orEmpty() else ""
+                    val date = if (colDate >= 0) cursor.getLong(colDate) else 0L
+                    val isRead = if (colRead >= 0) cursor.getInt(colRead) == 1 else true
+                    val type = if (colType >= 0) cursor.getInt(colType) else Telephony.Sms.MESSAGE_TYPE_INBOX
+                    val subId = if (colSubId >= 0) cursor.getInt(colSubId) else -1
+                    val isIncoming = type == Telephony.Sms.MESSAGE_TYPE_INBOX
 
-                        val address = if (colAddress >= 0) cursor.getString(colAddress).orEmpty() else ""
-                        val body = if (colBody >= 0) cursor.getString(colBody).orEmpty() else ""
-                        val date = if (colDate >= 0) cursor.getLong(colDate) else 0L
-                        val isRead = if (colRead >= 0) cursor.getInt(colRead) == 1 else true
-                        val type = if (colType >= 0) cursor.getInt(colType) else Telephony.Sms.MESSAGE_TYPE_INBOX
-                        val subId = if (colSubId >= 0) cursor.getInt(colSubId) else -1
-                        val isIncoming = type == Telephony.Sms.MESSAGE_TYPE_INBOX
-
-                        val acc = summaries[threadId]
-                        if (acc == null) {
-                            summaries[threadId] = MutableConversationAcc(
-                                threadId = threadId,
-                                address = address,
-                                normalizedAddress = PhoneNumberNormalizer.normalize(address),
-                                latestBody = body,
-                                latestTimestamp = date,
-                                unreadCount = if (!isRead && isIncoming) 1 else 0,
-                                messageCount = 1,
-                                latestIsIncoming = isIncoming,
-                                lastSubscriptionId = subId,
-                                detectedOtp = if (isIncoming) OtpDetector.extractOtp(body) else null
-                            )
-                        } else {
-                            acc.messageCount += 1
-                            if (!isRead && isIncoming) {
-                                acc.unreadCount += 1
-                            }
-                            if (acc.address.isBlank() && address.isNotBlank()) {
-                                acc.address = address
-                                acc.normalizedAddress = PhoneNumberNormalizer.normalize(address)
-                            }
+                    val acc = summaries[threadId]
+                    if (acc == null) {
+                        summaries[threadId] = MutableConversationAcc(
+                            threadId = threadId,
+                            address = address,
+                            normalizedAddress = PhoneNumberNormalizer.normalize(address),
+                            latestBody = body,
+                            latestTimestamp = date,
+                            unreadCount = if (!isRead && isIncoming) 1 else 0,
+                            messageCount = 1,
+                            latestIsIncoming = isIncoming,
+                            lastSubscriptionId = subId,
+                            detectedOtp = if (isIncoming) OtpDetector.extractOtp(body) else null
+                        )
+                    } else {
+                        acc.messageCount += 1
+                        if (!isRead && isIncoming) {
+                            acc.unreadCount += 1
+                        }
+                        if (acc.address.isBlank() && address.isNotBlank()) {
+                            acc.address = address
+                            acc.normalizedAddress = PhoneNumberNormalizer.normalize(address)
                         }
                     }
                 }
@@ -164,17 +183,17 @@ class SystemSmsDataSource(
             }
 
             val list = mutableListOf<SmsMessage>()
-            runCatching {
-                contentResolver.query(
-                    Telephony.Sms.CONTENT_URI,
-                    null,
-                    selection,
-                    selectionArgs,
-                    "${Telephony.Sms.DATE} ASC"
-                )?.use { cursor ->
-                    while (cursor.moveToNext()) {
-                        list.add(cursor.toSmsMessage())
-                    }
+            queryWithSubIdFallback(
+                uri = Telephony.Sms.CONTENT_URI,
+                projection = messageListProjection(),
+                fallbackProjection = MESSAGE_LIST_PROJECTION_BASE,
+                selection = selection,
+                selectionArgs = selectionArgs,
+                sortOrder = "${Telephony.Sms.DATE} ASC"
+            )?.use { cursor ->
+                val indices = CursorIndices.from(cursor)
+                while (cursor.moveToNext()) {
+                    list.add(cursor.toSmsMessage(indices))
                 }
             }
             list
@@ -184,17 +203,16 @@ class SystemSmsDataSource(
         if (!PermissionAndRoleHelper.isPermissionGranted(context, android.Manifest.permission.READ_SMS)) {
             return@withContext null
         }
-        runCatching {
-            contentResolver.query(
-                ContentUris.withAppendedId(Telephony.Sms.CONTENT_URI, messageId),
-                null,
-                null,
-                null,
-                null
-            )?.use { cursor ->
-                if (cursor.moveToFirst()) cursor.toSmsMessage() else null
-            }
-        }.getOrNull()
+        queryWithSubIdFallback(
+            uri = ContentUris.withAppendedId(Telephony.Sms.CONTENT_URI, messageId),
+            projection = messageListProjection(),
+            fallbackProjection = MESSAGE_LIST_PROJECTION_BASE,
+            selection = null,
+            selectionArgs = null,
+            sortOrder = null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.toSmsMessage(CursorIndices.from(cursor)) else null
+        }
     }
 
     suspend fun searchMessages(query: String, limit: Int = 150): List<SmsMessage> =
@@ -206,17 +224,17 @@ class SystemSmsDataSource(
             }
             val pattern = "%$trimmed%"
             val results = mutableListOf<SmsMessage>()
-            runCatching {
-                contentResolver.query(
-                    Telephony.Sms.CONTENT_URI,
-                    null,
-                    "${Telephony.Sms.BODY} LIKE ? OR ${Telephony.Sms.ADDRESS} LIKE ?",
-                    arrayOf(pattern, pattern),
-                    "${Telephony.Sms.DATE} DESC"
-                )?.use { cursor ->
-                    while (cursor.moveToNext() && results.size < limit) {
-                        results.add(cursor.toSmsMessage())
-                    }
+            queryWithSubIdFallback(
+                uri = Telephony.Sms.CONTENT_URI,
+                projection = messageListProjection(),
+                fallbackProjection = MESSAGE_LIST_PROJECTION_BASE,
+                selection = "${Telephony.Sms.BODY} LIKE ? OR ${Telephony.Sms.ADDRESS} LIKE ?",
+                selectionArgs = arrayOf(pattern, pattern),
+                sortOrder = "${Telephony.Sms.DATE} DESC"
+            )?.use { cursor ->
+                val indices = CursorIndices.from(cursor)
+                while (cursor.moveToNext() && results.size < limit) {
+                    results.add(cursor.toSmsMessage(indices))
                 }
             }
             results
@@ -227,17 +245,17 @@ class SystemSmsDataSource(
             return@withContext emptyList()
         }
         val list = mutableListOf<SmsMessage>()
-        runCatching {
-            contentResolver.query(
-                Telephony.Sms.CONTENT_URI,
-                null,
-                null,
-                null,
-                "${Telephony.Sms.DATE} ASC"
-            )?.use { cursor ->
-                while (cursor.moveToNext()) {
-                    list.add(cursor.toSmsMessage())
-                }
+        queryWithSubIdFallback(
+            uri = Telephony.Sms.CONTENT_URI,
+            projection = messageListProjection(),
+            fallbackProjection = MESSAGE_LIST_PROJECTION_BASE,
+            selection = null,
+            selectionArgs = null,
+            sortOrder = "${Telephony.Sms.DATE} ASC"
+        )?.use { cursor ->
+            val indices = CursorIndices.from(cursor)
+            while (cursor.moveToNext()) {
+                list.add(cursor.toSmsMessage(indices))
             }
         }
         list
@@ -491,17 +509,95 @@ class SystemSmsDataSource(
         }
     }
 
-    private fun Cursor.toSmsMessage(): SmsMessage {
-        val id = getLongOrDefault(Telephony.Sms._ID, -1L)
-        val threadId = getLongOrDefault(Telephony.Sms.THREAD_ID, -1L)
-        val address = getStringOrDefault(Telephony.Sms.ADDRESS, "")
-        val body = getStringOrDefault(Telephony.Sms.BODY, "")
-        val date = getLongOrDefault(Telephony.Sms.DATE, 0L)
-        val isRead = getIntOrDefault(Telephony.Sms.READ, 1) == 1
-        val typeCode = getIntOrDefault(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_INBOX)
-        val statusCode = getIntOrDefault(Telephony.Sms.STATUS, Telephony.Sms.STATUS_NONE)
-        val errorCode = getIntOrDefault(Telephony.Sms.ERROR_CODE, 0)
-        val subId = getIntOrDefault("sub_id", -1)
+    private fun querySmsCursor(
+        projection: Array<String>,
+        fallbackProjection: Array<String>,
+        limit: Int?
+    ): Cursor? {
+        if (limit != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val bundle = Bundle().apply {
+                putInt(ContentResolver.QUERY_ARG_LIMIT, limit)
+                putStringArray(ContentResolver.QUERY_ARG_SORT_COLUMNS, arrayOf(Telephony.Sms.DATE))
+                putInt(ContentResolver.QUERY_ARG_SORT_DIRECTION, ContentResolver.QUERY_SORT_DIRECTION_DESCENDING)
+            }
+            val fastCursor = runCatching {
+                contentResolver.query(Telephony.Sms.CONTENT_URI, projection, bundle, null)
+            }.getOrNull()
+            if (fastCursor != null) return fastCursor
+        }
+        return queryWithSubIdFallback(
+            uri = Telephony.Sms.CONTENT_URI,
+            projection = projection,
+            fallbackProjection = fallbackProjection,
+            selection = null,
+            selectionArgs = null,
+            sortOrder = "${Telephony.Sms.DATE} DESC"
+        )
+    }
+
+    private fun queryWithSubIdFallback(
+        uri: Uri,
+        projection: Array<String>,
+        fallbackProjection: Array<String>,
+        selection: String?,
+        selectionArgs: Array<String>?,
+        sortOrder: String?
+    ): Cursor? {
+        return runCatching {
+            contentResolver.query(uri, projection, selection, selectionArgs, sortOrder)
+        }.getOrElse {
+            supportsSubIdColumn = false
+            runCatching {
+                contentResolver.query(uri, fallbackProjection, selection, selectionArgs, sortOrder)
+            }.getOrNull()
+        }
+    }
+
+    private fun conversationScanProjection(): Array<String> =
+        if (supportsSubIdColumn) CONVERSATION_SCAN_PROJECTION_WITH_SUB else CONVERSATION_SCAN_PROJECTION_BASE
+
+    private fun messageListProjection(): Array<String> =
+        if (supportsSubIdColumn) MESSAGE_LIST_PROJECTION_WITH_SUB else MESSAGE_LIST_PROJECTION_BASE
+
+    private data class CursorIndices(
+        val id: Int,
+        val threadId: Int,
+        val address: Int,
+        val body: Int,
+        val date: Int,
+        val read: Int,
+        val type: Int,
+        val status: Int,
+        val errorCode: Int,
+        val subId: Int
+    ) {
+        companion object {
+            fun from(cursor: Cursor) = CursorIndices(
+                id = cursor.getColumnIndex(Telephony.Sms._ID),
+                threadId = cursor.getColumnIndex(Telephony.Sms.THREAD_ID),
+                address = cursor.getColumnIndex(Telephony.Sms.ADDRESS),
+                body = cursor.getColumnIndex(Telephony.Sms.BODY),
+                date = cursor.getColumnIndex(Telephony.Sms.DATE),
+                read = cursor.getColumnIndex(Telephony.Sms.READ),
+                type = cursor.getColumnIndex(Telephony.Sms.TYPE),
+                status = cursor.getColumnIndex(Telephony.Sms.STATUS),
+                errorCode = cursor.getColumnIndex(Telephony.Sms.ERROR_CODE),
+                subId = cursor.getColumnIndex("sub_id")
+            )
+        }
+    }
+
+    private fun Cursor.toSmsMessage(indices: CursorIndices): SmsMessage {
+        val id = if (indices.id >= 0 && !isNull(indices.id)) getLong(indices.id) else -1L
+        val threadId = if (indices.threadId >= 0 && !isNull(indices.threadId)) getLong(indices.threadId) else -1L
+        val address = if (indices.address >= 0 && !isNull(indices.address)) getString(indices.address) ?: "" else ""
+        val body = if (indices.body >= 0 && !isNull(indices.body)) getString(indices.body) ?: "" else ""
+        val date = if (indices.date >= 0 && !isNull(indices.date)) getLong(indices.date) else 0L
+        val isRead = if (indices.read >= 0 && !isNull(indices.read)) getInt(indices.read) == 1 else true
+        val typeCode = if (indices.type >= 0 && !isNull(indices.type)) getInt(indices.type) else Telephony.Sms.MESSAGE_TYPE_INBOX
+        val statusCode = if (indices.status >= 0 && !isNull(indices.status)) getInt(indices.status) else Telephony.Sms.STATUS_NONE
+        val errorCode = if (indices.errorCode >= 0 && !isNull(indices.errorCode)) getInt(indices.errorCode) else 0
+        val subId = if (indices.subId >= 0 && !isNull(indices.subId)) getInt(indices.subId) else -1
 
         val boxType = MessageBoxType.fromProviderCode(typeCode)
         val isIncoming = boxType == MessageBoxType.INBOX
@@ -531,21 +627,6 @@ class SystemSmsDataSource(
         )
     }
 
-    private fun Cursor.getLongOrDefault(column: String, default: Long): Long {
-        val idx = getColumnIndex(column)
-        return if (idx >= 0 && !isNull(idx)) getLong(idx) else default
-    }
-
-    private fun Cursor.getIntOrDefault(column: String, default: Int): Int {
-        val idx = getColumnIndex(column)
-        return if (idx >= 0 && !isNull(idx)) getInt(idx) else default
-    }
-
-    private fun Cursor.getStringOrDefault(column: String, default: String): String {
-        val idx = getColumnIndex(column)
-        return if (idx >= 0 && !isNull(idx)) getString(idx) ?: default else default
-    }
-
     private class MutableConversationAcc(
         val threadId: Long,
         var address: String,
@@ -570,5 +651,32 @@ class SystemSmsDataSource(
             lastSubscriptionId = lastSubscriptionId,
             detectedOtp = detectedOtp
         )
+    }
+
+    companion object {
+        private val CONVERSATION_SCAN_PROJECTION_BASE = arrayOf(
+            Telephony.Sms.THREAD_ID,
+            Telephony.Sms.ADDRESS,
+            Telephony.Sms.BODY,
+            Telephony.Sms.DATE,
+            Telephony.Sms.READ,
+            Telephony.Sms.TYPE
+        )
+
+        private val CONVERSATION_SCAN_PROJECTION_WITH_SUB = CONVERSATION_SCAN_PROJECTION_BASE + "sub_id"
+
+        private val MESSAGE_LIST_PROJECTION_BASE = arrayOf(
+            Telephony.Sms._ID,
+            Telephony.Sms.THREAD_ID,
+            Telephony.Sms.ADDRESS,
+            Telephony.Sms.BODY,
+            Telephony.Sms.DATE,
+            Telephony.Sms.READ,
+            Telephony.Sms.TYPE,
+            Telephony.Sms.STATUS,
+            Telephony.Sms.ERROR_CODE
+        )
+
+        private val MESSAGE_LIST_PROJECTION_WITH_SUB = MESSAGE_LIST_PROJECTION_BASE + "sub_id"
     }
 }

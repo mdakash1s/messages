@@ -4,23 +4,26 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.view.Display
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.messages.app.core.ui.MessagesTheme
 import com.messages.app.di.MessagesServiceLocator
 import com.messages.app.presentation.DeepLinkLaunchTarget
 import com.messages.app.presentation.MessagesApp
 import com.messages.app.presentation.main.MainViewModel
 import com.messages.app.service.SmsNotificationHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     private var deepLinkState by mutableStateOf<DeepLinkLaunchTarget?>(null)
     private lateinit var mainViewModel: MainViewModel
@@ -29,7 +32,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         configurePreferredRefreshRate()
-        SmsNotificationHelper.ensureChannels(this)
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            SmsNotificationHelper.ensureChannels(applicationContext)
+        }
 
         val container = MessagesServiceLocator.getContainer(applicationContext)
         mainViewModel = ViewModelProvider(
@@ -41,9 +47,11 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val prefs by mainViewModel.preferences.collectAsStateWithLifecycle()
+
             MessagesTheme(
                 themeMode = prefs.themeMode,
                 dynamicColor = prefs.dynamicColorEnabled,
+                amoledBlack = prefs.amoledBlackEnabled,
                 accentPalette = prefs.accentPalette
             ) {
                 MessagesApp(

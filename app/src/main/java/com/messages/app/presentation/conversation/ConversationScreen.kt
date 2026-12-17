@@ -63,6 +63,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -80,6 +81,7 @@ import com.messages.app.core.common.SmsSegmentCalculator
 import com.messages.app.core.ui.ContactAvatar
 import com.messages.app.core.ui.DateTimeFormatter
 import com.messages.app.core.ui.EmptyStateView
+import com.messages.app.core.ui.MessageBodyText
 import com.messages.app.core.ui.MessagesIcons
 import com.messages.app.core.ui.MonoFontFamily
 import com.messages.app.core.ui.OtpQuickCopyPill
@@ -133,7 +135,17 @@ fun ConversationScreen(
     onToggleSelectMessage: (Long) -> Unit,
     onClearMessageSelection: () -> Unit,
     onOpenMessageDetails: (Long) -> Unit,
-    onShowToast: (String) -> Unit
+    onShowToast: (String) -> Unit,
+    onAppendDraft: (String, Boolean) -> Unit = { snippet, addSpace ->
+        val next = when {
+            uiState.draftText.isEmpty() -> snippet
+            addSpace && !uiState.draftText.last().isWhitespace() -> "${uiState.draftText} $snippet"
+            else -> "${uiState.draftText}$snippet"
+        }
+        onDraftChange(next)
+    },
+    onAddQuickReply: (String) -> Unit = {},
+    onRemoveQuickReply: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val listState = rememberLazyListState()
@@ -143,6 +155,8 @@ fun ConversationScreen(
     var simMenuExpanded by remember { mutableStateOf(false) }
     var showScheduleDialog by remember { mutableStateOf(false) }
     var showDeleteThreadDialog by remember { mutableStateOf(false) }
+    var showQuickTray by remember { mutableStateOf(false) }
+    var quickTrayTab by remember { mutableIntStateOf(0) }
     var didInitialScroll by remember(uiState.threadId, uiState.address) { mutableStateOf(false) }
     var prevMessageCount by remember(uiState.threadId, uiState.address) { mutableStateOf(0) }
 
@@ -395,9 +409,9 @@ fun ConversationScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.Bottom,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     if (uiState.activeSims.size > 1) {
                         val activeSim = uiState.activeSims.firstOrNull {
@@ -449,6 +463,54 @@ fun ConversationScreen(
                         }
                     }
 
+                    IconButton(
+                        onClick = {
+                            if (showQuickTray && quickTrayTab == 0) {
+                                showQuickTray = false
+                            } else {
+                                quickTrayTab = 0
+                                showQuickTray = true
+                            }
+                        },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("composer_quick_replies_button")
+                    ) {
+                        Icon(
+                            imageVector = MessagesIcons.Bolt,
+                            contentDescription = "Quick replies",
+                            tint = if (showQuickTray && quickTrayTab == 0) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            if (showQuickTray && quickTrayTab == 1) {
+                                showQuickTray = false
+                            } else {
+                                quickTrayTab = 1
+                                showQuickTray = true
+                            }
+                        },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("composer_emoji_button")
+                    ) {
+                        Icon(
+                            imageVector = MessagesIcons.Mood,
+                            contentDescription = "Emojis",
+                            tint = if (showQuickTray && quickTrayTab == 1) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+
                     OutlinedTextField(
                         value = uiState.draftText,
                         onValueChange = onDraftChange,
@@ -483,7 +545,10 @@ fun ConversationScreen(
                             }
                         }
                         Surface(
-                            onClick = onSend,
+                            onClick = {
+                                showQuickTray = false
+                                onSend()
+                            },
                             enabled = uiState.draftText.isNotBlank() && !uiState.isSending,
                             shape = CircleShape,
                             color = if (uiState.draftText.isNotBlank()) {
@@ -520,6 +585,21 @@ fun ConversationScreen(
                         modifier = Modifier.padding(start = 20.dp, bottom = 6.dp)
                     )
                 }
+
+                AnimatedVisibility(visible = showQuickTray) {
+                    QuickReplyEmojiTray(
+                        templates = uiState.quickReplyTemplates,
+                        initialTab = quickTrayTab,
+                        onInsertQuickReply = { template ->
+                            onAppendDraft(template, true)
+                        },
+                        onInsertEmoji = { emoji ->
+                            onAppendDraft(emoji, false)
+                        },
+                        onAddTemplate = onAddQuickReply,
+                        onRemoveTemplate = onRemoveQuickReply
+                    )
+                }
             }
         }
     ) { padding ->
@@ -552,29 +632,33 @@ fun ConversationScreen(
                         contentType = { "message_bubble" }
                     ) { item ->
                         val message = item.message
-                        if (item.dateHeader != null) {
-                            DateSeparatorChip(item.dateHeader)
-                        }
+                        Column(modifier = Modifier.animateItem()) {
+                            if (item.dateHeader != null) {
+                                DateSeparatorChip(item.dateHeader)
+                            }
 
-                        MessageBubbleItem(
-                            message = message,
-                            sims = uiState.activeSims,
-                            isSelected = message.id in uiState.selectedMessageIds,
-                            onClick = {
-                                if (isMultiSelect) {
-                                    onToggleSelectMessage(message.id)
-                                } else if (message.deliveryStatus == DeliveryStatus.FAILED) {
-                                    onRetryMessage(message.id)
-                                }
-                            },
-                            onLongClick = { onToggleSelectMessage(message.id) },
-                            onCopyOtp = { otp ->
-                                copyToClipboard(context, "OTP Code", otp, isSensitive = true)
-                                onShowToast("Copied OTP $otp")
-                            },
-                            onRetry = { onRetryMessage(message.id) },
-                            onOpenDetails = { onOpenMessageDetails(message.id) }
-                        )
+                            MessageBubbleItem(
+                                message = message,
+                                sims = uiState.activeSims,
+                                isSelected = message.id in uiState.selectedMessageIds,
+                                chatFontScale = uiState.chatFontScale,
+                                onClick = {
+                                    if (isMultiSelect) {
+                                        onToggleSelectMessage(message.id)
+                                    } else if (message.deliveryStatus == DeliveryStatus.FAILED) {
+                                        onRetryMessage(message.id)
+                                    }
+                                },
+                                onLongClick = { onToggleSelectMessage(message.id) },
+                                onCopyOtp = { otp ->
+                                    copyToClipboard(context, "OTP Code", otp, isSensitive = true)
+                                    onShowToast("Copied OTP $otp")
+                                },
+                                onShowMessage = onShowToast,
+                                onRetry = { onRetryMessage(message.id) },
+                                onOpenDetails = { onOpenMessageDetails(message.id) }
+                            )
+                        }
                     }
                 }
             }
@@ -662,9 +746,11 @@ private fun MessageBubbleItem(
     message: SmsMessage,
     sims: List<SimInfo>,
     isSelected: Boolean,
+    chatFontScale: Float,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onCopyOtp: (String) -> Unit,
+    onShowMessage: (String) -> Unit,
     onRetry: () -> Unit,
     onOpenDetails: () -> Unit
 ) {
@@ -691,6 +777,12 @@ private fun MessageBubbleItem(
         message.deliveryStatus == DeliveryStatus.FAILED -> MaterialTheme.colorScheme.onErrorContainer
         else -> MaterialTheme.colorScheme.onPrimary
     }
+    val linkColor = when {
+        isSelected -> MaterialTheme.colorScheme.primary
+        isIncoming -> MaterialTheme.colorScheme.primary
+        message.deliveryStatus == DeliveryStatus.FAILED -> MaterialTheme.colorScheme.onErrorContainer
+        else -> MaterialTheme.colorScheme.onPrimary
+    }
     val bubbleShape = if (isIncoming) IncomingBubbleShape else OutgoingBubbleShape
 
     Column(
@@ -710,10 +802,15 @@ private fun MessageBubbleItem(
             color = bubbleColor
         ) {
             Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                Text(
-                    text = message.body,
+                MessageBodyText(
+                    body = message.body,
+                    detectedOtp = message.detectedOtp,
+                    textColor = textColor,
+                    linkColor = linkColor,
+                    fontScale = chatFontScale,
                     style = MaterialTheme.typography.bodyLarge,
-                    color = textColor
+                    onCopyOtp = onCopyOtp,
+                    onShowMessage = onShowMessage
                 )
 
                 if (!message.detectedOtp.isNullOrBlank()) {
@@ -845,24 +942,23 @@ fun MessageDetailsScreen(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    DetailRow("Direction", if (message.isIncoming) "Incoming (Received)" else "Outgoing (Sent)")
+                    DetailRow("Type", if (message.isIncoming) "Received" else "Sent")
                     DetailRow(if (message.isIncoming) "From" else "To", message.address)
-                    DetailRow("Timestamp", DateTimeFormatter.formatFullDateTime(context, message.timestamp))
-                    DetailRow("Provider Box", message.boxType.name)
-                    DetailRow("Delivery Status", message.deliveryStatus.name)
+                    DetailRow("Time", DateTimeFormatter.formatFullDateTime(context, message.timestamp))
+                    if (message.deliveryStatus != DeliveryStatus.NONE) {
+                        DetailRow(
+                            "Status",
+                            message.deliveryStatus.name.lowercase().replaceFirstChar { it.uppercase() }
+                        )
+                    }
                     if (message.errorCode != 0) {
                         DetailRow("Error Code", message.errorCode.toString())
                     }
+                    DetailRow("SIM", simInfo?.fullLabel ?: "Default SIM")
                     DetailRow(
-                        "SIM Card",
-                        simInfo?.fullLabel ?: if (message.subscriptionId > 0) "Sub ID ${message.subscriptionId}" else "Default SIM"
+                        "Length",
+                        "${message.body.length} chars · ${segment.segmentCount} part${if (segment.segmentCount > 1) "s" else ""}"
                     )
-                    DetailRow(
-                        "Encoding & Size",
-                        "${if (segment.isUnicode) "UCS-2 Unicode" else "GSM-7"} · ${message.body.length} chars (${segment.segmentCount} part${if (segment.segmentCount > 1) "s" else ""})"
-                    )
-                    DetailRow("Thread ID", message.threadId.toString())
-                    DetailRow("Message ID", message.id.toString())
                 }
             }
 

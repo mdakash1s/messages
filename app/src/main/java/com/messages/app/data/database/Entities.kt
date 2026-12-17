@@ -54,3 +54,22 @@ data class MessageStatusOverlayEntity(
     val errorCode: Int = 0,
     val updatedAt: Long = System.currentTimeMillis()
 )
+
+@Entity(tableName = "cached_conversations")
+data class CachedConversationEntity(
+    @PrimaryKey val threadId: Long,
+    val address: String,
+    val normalizedAddress: String,
+    val contactName: String?,
+    val contactPhotoUri: String?,
+    val snippet: String,
+    val timestamp: Long,
+    val unreadCount: Int,
+    val messageCount: Int,
+    val isArchived: Boolean,
+    val isPinned: Boolean,
+    val isSpam: Boolean,
+    val isBlocked: Boolean,
+    val lastSubscriptionId: Int,
+    val detectedOtp: String?
+)

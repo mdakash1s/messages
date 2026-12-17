@@ -2,6 +2,7 @@ package com.messages.app.presentation.inbox
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -9,6 +10,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -47,14 +49,18 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -110,6 +116,7 @@ fun InboxScreen(
     val context = LocalContext.current
     var overflowExpanded by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var pendingDeleteConversation by remember { mutableStateOf<Conversation?>(null) }
     var requestedPermissionsOnce by remember { mutableStateOf(false) }
 
     val permissionsLauncher = rememberLauncherForActivityResult(
@@ -118,10 +125,12 @@ fun InboxScreen(
         onRefreshRoleAndPermissions()
     }
 
-    LaunchedEffect(uiState.permissionState.hasCoreSmsPermissions) {
-        if (!uiState.permissionState.hasCoreSmsPermissions && !requestedPermissionsOnce) {
+    LaunchedEffect(uiState.isLoading, uiState.permissionState.hasCoreSmsPermissions) {
+        if (!uiState.isLoading && !uiState.permissionState.hasCoreSmsPermissions && !requestedPermissionsOnce) {
             requestedPermissionsOnce = true
-            permissionsLauncher.launch(PermissionAndRoleHelper.getAllRecommendedPermissions())
+            runCatching {
+                permissionsLauncher.launch(PermissionAndRoleHelper.getAllRecommendedPermissions())
+            }
         }
     }
 
@@ -266,8 +275,8 @@ fun InboxScreen(
                     item(key = "default_sms_banner", contentType = "banner") {
                         DefaultSmsBanner(
                             onSetDefaultClick = {
-                                PermissionAndRoleHelper.createRequestDefaultSmsIntent(context)?.let {
-                                    roleLauncher.launch(it)
+                                PermissionAndRoleHelper.createRequestDefaultSmsIntent(context)?.let { intent ->
+                                    runCatching { roleLauncher.launch(intent) }
                                 }
                             },
                             onDismiss = onDismissDefaultBanner,
@@ -279,9 +288,9 @@ fun InboxScreen(
                 if (uiState.inboxConversations.isEmpty()) {
                     item(key = "empty_inbox", contentType = "empty_state") {
                         EmptyStateView(
-                            title = "Your inbox is clear",
-                            subtitle = "Start a new conversation or wait for incoming SMS on your SIM.",
-                            actionLabel = "New message",
+                            title = "No messages yet",
+                            subtitle = "Tap Start chat to begin a conversation.",
+                            actionLabel = "Start chat",
                             onAction = onNewMessage
                         )
                     }
@@ -291,28 +300,114 @@ fun InboxScreen(
                         key = { it.threadId },
                         contentType = { "conversation_row" }
                     ) { conversation ->
-                        ConversationRowCard(
-                            conversation = conversation,
-                            sims = uiState.activeSims,
-                            isSelected = conversation.threadId in uiState.selectedThreadIds,
-                            onClick = {
-                                if (isMultiSelect) {
-                                    onToggleThreadSelection(conversation.threadId)
-                                } else {
-                                    onOpenConversation(conversation)
+                        val currentConversation by rememberUpdatedState(conversation)
+                        val dismissState = rememberSwipeToDismissBoxState(
+                            confirmValueChange = { value ->
+                                when (value) {
+                                    SwipeToDismissBoxValue.StartToEnd -> {
+                                        onArchiveConversation(currentConversation)
+                                        true
+                                    }
+                                    SwipeToDismissBoxValue.EndToStart -> {
+                                        pendingDeleteConversation = currentConversation
+                                        false
+                                    }
+                                    SwipeToDismissBoxValue.Settled -> false
                                 }
-                            },
-                            onLongClick = { onToggleThreadSelection(conversation.threadId) },
-                            onCopyOtp = { otp ->
-                                copyToClipboard(context, "OTP Code", otp, isSensitive = true)
-                                onShowMessage("Copied OTP $otp")
-                            },
-                            onArchive = { onArchiveConversation(conversation) },
-                            onPin = { onPinConversation(conversation) },
-                            onMarkRead = { onMarkRead(conversation.threadId) },
-                            onReportSpam = { onReportSpam(conversation) },
-                            onDelete = { onDeleteConversation(conversation.threadId) }
+                            }
                         )
+
+                        LaunchedEffect(conversation.threadId, conversation.isArchived) {
+                            if (dismissState.currentValue != SwipeToDismissBoxValue.Settled) {
+                                dismissState.snapTo(SwipeToDismissBoxValue.Settled)
+                            }
+                        }
+
+                        SwipeToDismissBox(
+                            state = dismissState,
+                            gesturesEnabled = !isMultiSelect,
+                            modifier = Modifier.animateItem(),
+                            backgroundContent = {
+                                val direction = dismissState.dismissDirection
+                                val bgColor by animateColorAsState(
+                                    targetValue = when (direction) {
+                                        SwipeToDismissBoxValue.StartToEnd -> Color(0xFF0E7C66)
+                                        SwipeToDismissBoxValue.EndToStart -> MaterialTheme.colorScheme.errorContainer
+                                        SwipeToDismissBoxValue.Settled -> Color.Transparent
+                                    },
+                                    label = "swipe_bg_color"
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clip(MaterialTheme.shapes.medium)
+                                        .background(bgColor)
+                                        .padding(horizontal = 20.dp),
+                                    contentAlignment = when (direction) {
+                                        SwipeToDismissBoxValue.StartToEnd -> Alignment.CenterStart
+                                        SwipeToDismissBoxValue.EndToStart -> Alignment.CenterEnd
+                                        SwipeToDismissBoxValue.Settled -> Alignment.Center
+                                    }
+                                ) {
+                                    when (direction) {
+                                        SwipeToDismissBoxValue.StartToEnd -> Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = MessagesIcons.Archive,
+                                                contentDescription = "Archive",
+                                                tint = Color.White
+                                            )
+                                            Text(
+                                                text = "Archive",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = Color.White
+                                            )
+                                        }
+                                        SwipeToDismissBoxValue.EndToStart -> Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                text = "Delete",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = MaterialTheme.colorScheme.onErrorContainer
+                                            )
+                                            Icon(
+                                                imageVector = Icons.Rounded.Delete,
+                                                contentDescription = "Delete",
+                                                tint = MaterialTheme.colorScheme.onErrorContainer
+                                            )
+                                        }
+                                        SwipeToDismissBoxValue.Settled -> Unit
+                                    }
+                                }
+                            }
+                        ) {
+                            ConversationRowCard(
+                                conversation = conversation,
+                                sims = uiState.activeSims,
+                                isSelected = conversation.threadId in uiState.selectedThreadIds,
+                                onClick = {
+                                    if (isMultiSelect) {
+                                        onToggleThreadSelection(conversation.threadId)
+                                    } else {
+                                        onOpenConversation(conversation)
+                                    }
+                                },
+                                onLongClick = { onToggleThreadSelection(conversation.threadId) },
+                                onCopyOtp = { otp ->
+                                    copyToClipboard(context, "OTP Code", otp, isSensitive = true)
+                                    onShowMessage("Copied OTP $otp")
+                                },
+                                onArchive = { onArchiveConversation(conversation) },
+                                onPin = { onPinConversation(conversation) },
+                                onMarkRead = { onMarkRead(conversation.threadId) },
+                                onReportSpam = { onReportSpam(conversation) },
+                                onDelete = { pendingDeleteConversation = conversation }
+                            )
+                        }
                     }
                 }
 
@@ -338,6 +433,28 @@ fun InboxScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showDeleteConfirm = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    pendingDeleteConversation?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteConversation = null },
+            title = { Text("Delete conversation?") },
+            text = { Text("Permanently delete messages with ${target.displayTitle} from your device?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val threadId = target.threadId
+                    pendingDeleteConversation = null
+                    onDeleteConversation(threadId)
+                }) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteConversation = null }) {
                     Text("Cancel")
                 }
             }

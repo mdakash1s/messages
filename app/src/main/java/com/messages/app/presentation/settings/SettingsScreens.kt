@@ -1,5 +1,7 @@
 package com.messages.app.presentation.settings
 
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -27,7 +29,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material3.AlertDialog
@@ -44,11 +45,13 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.FilterChip
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -63,6 +66,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.fragment.app.FragmentActivity
+import com.messages.app.core.common.AppLockHelper
 import com.messages.app.core.ui.MessagesIcons
 import com.messages.app.core.ui.accentSeedColor
 import com.messages.app.domain.model.AccentPalette
@@ -70,7 +75,10 @@ import com.messages.app.domain.model.NotificationPrivacy
 import com.messages.app.domain.model.SimInfo
 import com.messages.app.domain.model.ThemeMode
 import com.messages.app.domain.model.UserPreferences
+import com.messages.app.presentation.lock.PinSetupDialog
 import com.messages.app.presentation.main.MainUiState
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * Screen 14: Settings Screen
@@ -87,12 +95,22 @@ fun SettingsScreen(
     onOpenSimSettings: () -> Unit,
     onOpenDefaultSmsRole: () -> Unit,
     onOpenBackupRestore: () -> Unit,
-    onOpenAbout: () -> Unit,
+    onOpenAbout: () -> Unit = {},
     onToggleSpamFilter: (Boolean) -> Unit,
     onToggleOtpHighlight: (Boolean) -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onToggleAppLock: (Boolean) -> Unit = {},
+    onAppLockTimeoutChange: (Int) -> Unit = {},
+    onSetAppPin: (String) -> Unit = {},
+    onClearAppPin: () -> Unit = {},
+    onShowMessage: (String) -> Unit = {}
 ) {
+    val context = LocalContext.current
+    val fragmentActivity = remember(context) { context.findFragmentActivity() }
     val prefs = uiState.preferences
+    var showPinSetupDialog by remember { mutableStateOf(false) }
+    var enableLockAfterPinSetup by remember { mutableStateOf(false) }
+    val canBiometric = remember(context) { AppLockHelper.canUseDeviceBiometricOrCredential(context) }
 
     Scaffold(
         topBar = {
@@ -141,7 +159,7 @@ fun SettingsScreen(
             SettingsRowItem(
                 icon = MessagesIcons.Sms,
                 title = "Default SMS App",
-                subtitle = if (uiState.permissionState.isDefaultSmsApp) "Active default SMS client" else "Tap to set as default",
+                subtitle = if (uiState.permissionState.isDefaultSmsApp) "Active default app" else "Tap to set as default",
                 onClick = onOpenDefaultSmsRole,
                 testTag = "settings_default_sms"
             )
@@ -151,7 +169,11 @@ fun SettingsScreen(
             SettingsRowItem(
                 icon = MessagesIcons.Palette,
                 title = "Theme & Appearance",
-                subtitle = "${prefs.themeMode.name.lowercase().replaceFirstChar { it.uppercase() }} · ${prefs.accentPalette.label}",
+                subtitle = buildString {
+                    append(prefs.themeMode.name.lowercase().replaceFirstChar { it.uppercase() })
+                    if (prefs.amoledBlackEnabled) append(" (AMOLED)")
+                    append(" · ${prefs.accentPalette.label}")
+                },
                 onClick = onOpenTheme,
                 testTag = "settings_theme"
             )
@@ -174,37 +196,147 @@ fun SettingsScreen(
 
             SettingsSwitchItem(
                 icon = MessagesIcons.Pin,
-                title = "Local OTP Detection",
-                subtitle = "Detect verification codes on-device for 1-tap copy (never logged or uploaded)",
+                title = "OTP Detection",
+                subtitle = "Highlight verification codes for one-tap copy",
                 checked = prefs.otpAutoHighlightEnabled,
                 onCheckedChange = onToggleOtpHighlight
             )
             SettingsSwitchItem(
                 icon = MessagesIcons.Shield,
-                title = "Local Spam Filter",
-                subtitle = "Filter suspicious links and blocked senders locally",
+                title = "Spam Filter",
+                subtitle = "Filter suspicious messages and blocked senders",
                 checked = prefs.spamFilterEnabled,
                 onCheckedChange = onToggleSpamFilter
             )
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
+            SettingsSwitchItem(
+                icon = MessagesIcons.Fingerprint,
+                title = "App Lock",
+                subtitle = when {
+                    prefs.appLockEnabled && prefs.hasAppPin -> "Locked with Fingerprint & PIN"
+                    prefs.appLockEnabled -> "Locked with Fingerprint / device lock"
+                    else -> "Require Fingerprint or PIN to open"
+                },
+                checked = prefs.appLockEnabled,
+                onCheckedChange = { enable ->
+                    if (!enable) {
+                        onToggleAppLock(false)
+                    } else if (prefs.hasAppPin) {
+                        onToggleAppLock(true)
+                    } else if (canBiometric && fragmentActivity != null) {
+                        AppLockHelper.authenticate(
+                            activity = fragmentActivity,
+                            title = "Enable App Lock",
+                            subtitle = "Verify your identity to lock Messages",
+                            allowDeviceCredential = true,
+                            onSuccess = { onToggleAppLock(true) },
+                            onError = { msg -> onShowMessage(msg) }
+                        )
+                    } else {
+                        enableLockAfterPinSetup = true
+                        showPinSetupDialog = true
+                    }
+                },
+                testTag = "settings_app_lock_switch"
+            )
+
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("4-Digit App PIN", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                if (prefs.hasAppPin) "Custom PIN configured" else "Optional fallback PIN",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (prefs.hasAppPin && (canBiometric || !prefs.appLockEnabled)) {
+                                TextButton(
+                                    onClick = onClearAppPin,
+                                    modifier = Modifier.testTag("settings_remove_pin")
+                                ) {
+                                    Text("Remove")
+                                }
+                            }
+                            TextButton(
+                                onClick = {
+                                    enableLockAfterPinSetup = false
+                                    showPinSetupDialog = true
+                                },
+                                modifier = Modifier.testTag("settings_set_pin")
+                            ) {
+                                Text(if (prefs.hasAppPin) "Change" else "Set PIN")
+                            }
+                        }
+                    }
+
+                    if (prefs.appLockEnabled) {
+                        Text(
+                            "Lock timeout when leaving app",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(
+                                0 to "Immediate",
+                                60 to "1 min",
+                                300 to "5 min"
+                            ).forEach { (seconds, label) ->
+                                FilterChip(
+                                    selected = prefs.appLockTimeoutSeconds == seconds,
+                                    onClick = { onAppLockTimeoutChange(seconds) },
+                                    label = { Text(label) },
+                                    modifier = Modifier.testTag("lock_timeout_$seconds")
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
             SettingsRowItem(
                 icon = MessagesIcons.Backup,
                 title = "Backup & Restore",
-                subtitle = "Export or restore messages locally (optional encryption)",
+                subtitle = "Export or restore your messages",
                 onClick = onOpenBackupRestore,
                 testTag = "settings_backup"
             )
-            SettingsRowItem(
-                icon = Icons.Rounded.Info,
-                title = "About Messages",
-                subtitle = "Offline-first SMS architecture & privacy info",
-                onClick = onOpenAbout,
-                testTag = "settings_about"
-            )
             Spacer(modifier = Modifier.height(24.dp))
         }
+    }
+
+    if (showPinSetupDialog) {
+        PinSetupDialog(
+            onDismiss = {
+                showPinSetupDialog = false
+                enableLockAfterPinSetup = false
+            },
+            onPinConfirmed = { pin ->
+                showPinSetupDialog = false
+                onSetAppPin(pin)
+                if (enableLockAfterPinSetup) {
+                    onToggleAppLock(true)
+                }
+                enableLockAfterPinSetup = false
+            }
+        )
     }
 }
 
@@ -254,7 +386,8 @@ private fun SettingsSwitchItem(
     title: String,
     subtitle: String,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    testTag: String? = null
 ) {
     Surface(
         shape = MaterialTheme.shapes.medium,
@@ -275,7 +408,11 @@ private fun SettingsSwitchItem(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            Switch(checked = checked, onCheckedChange = onCheckedChange)
+            Switch(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+                modifier = if (testTag != null) Modifier.testTag(testTag) else Modifier
+            )
         }
     }
 }
@@ -290,8 +427,19 @@ fun ThemeSettingsScreen(
     onThemeModeChange: (ThemeMode) -> Unit,
     onDynamicColorChange: (Boolean) -> Unit,
     onAccentChange: (AccentPalette) -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onAmoledBlackChange: (Boolean) -> Unit = {},
+    onChatFontScaleChange: (Float) -> Unit = {}
 ) {
+    val clampedScale = preferences.chatFontScale.coerceIn(0.85f, 1.35f)
+    val basePreviewStyle = MaterialTheme.typography.bodyMedium
+    val previewStyle = remember(basePreviewStyle, clampedScale) {
+        basePreviewStyle.copy(
+            fontSize = basePreviewStyle.fontSize * clampedScale,
+            lineHeight = basePreviewStyle.lineHeight * clampedScale
+        )
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -330,7 +478,7 @@ fun ThemeSettingsScreen(
                     ) {
                         Text(
                             "Hey! Are we still on for coffee at 4?",
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = previewStyle,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                         )
                     }
@@ -341,7 +489,7 @@ fun ThemeSettingsScreen(
                     ) {
                         Text(
                             "Yes! See you there in 10 mins.",
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = previewStyle,
                             color = MaterialTheme.colorScheme.onPrimary,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                         )
@@ -373,6 +521,26 @@ fun ThemeSettingsScreen(
                         style = MaterialTheme.typography.bodyLarge
                     )
                 }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("AMOLED Pure Black", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "Use true #000000 black surfaces in dark mode",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = preferences.amoledBlackEnabled,
+                    onCheckedChange = onAmoledBlackChange,
+                    modifier = Modifier.testTag("amoled_black_switch")
+                )
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -424,6 +592,43 @@ fun ThemeSettingsScreen(
                             Icon(Icons.Rounded.Check, contentDescription = palette.label, tint = Color.White)
                         }
                     }
+                }
+            }
+
+            HorizontalDivider()
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Chat Font Size (${(clampedScale * 100).roundToInt()}%)",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    if (abs(clampedScale - 1.0f) > 0.01f) {
+                        TextButton(onClick = { onChatFontScaleChange(1.0f) }) {
+                            Text("Reset")
+                        }
+                    }
+                }
+                Slider(
+                    value = clampedScale,
+                    onValueChange = onChatFontScaleChange,
+                    valueRange = 0.85f..1.35f,
+                    steps = 9,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("chat_font_size_slider")
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Small", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("Default", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("Large", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }
@@ -588,7 +793,7 @@ fun SimSettingsScreen(
                             Column {
                                 Text(sim.fullLabel, style = MaterialTheme.typography.titleSmall)
                                 Text(
-                                    sim.number ?: "Phone number unavailable · Sub ID ${sim.subscriptionId}",
+                                    sim.number ?: "Number unavailable",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -640,7 +845,7 @@ fun SimSettingsScreen(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("SMS Delivery Reports", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "Request carrier delivery confirmation when supported by your network",
+                        "Request delivery confirmation from your carrier",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -711,27 +916,13 @@ fun BackupRestoreScreen(
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
 
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Local-only backups", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        "Exports your SMS messages, archive states, blocked numbers, spam rules, and scheduled messages to a local JSON file. Never uploaded to any server.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
             if (!isDefaultSmsApp) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        "Note: Exporting works anytime, while restoring SMS messages into Android's system provider requires Messages to be your Default SMS app.",
+                        "Set Messages as your default SMS app to restore messages.",
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.padding(14.dp)
                     )
@@ -748,7 +939,7 @@ fun BackupRestoreScreen(
             ) {
                 Icon(MessagesIcons.Upload, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Export Local Backup")
+                Text("Export Backup")
             }
 
             OutlinedButton(
@@ -761,7 +952,7 @@ fun BackupRestoreScreen(
             ) {
                 Icon(MessagesIcons.Download, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Restore From Backup File")
+                Text("Restore From Backup")
             }
 
             uiState.lastSummary?.let { summary ->
@@ -775,8 +966,8 @@ fun BackupRestoreScreen(
                             style = MaterialTheme.typography.titleSmall
                         )
                         Text("Messages: ${summary.messagesCount} across ${summary.conversationsCount} threads")
-                        Text("Blocked: ${summary.blockedCount} · Filter rules: ${summary.rulesCount} · Scheduled: ${summary.scheduledCount}")
-                        Text("Encryption: ${if (summary.encrypted) "AES-256-GCM Passphrase Protected" else "Plain JSON"}")
+                        Text("Blocked: ${summary.blockedCount} · Rules: ${summary.rulesCount} · Scheduled: ${summary.scheduledCount}")
+                        Text("Protection: ${if (summary.encrypted) "Password protected" else "Standard backup"}")
                     }
                 }
             }
@@ -806,7 +997,7 @@ fun BackupRestoreScreen(
                 OutlinedTextField(
                     value = pass,
                     onValueChange = { pass = it },
-                    label = { Text("Passphrase (leave blank for plain JSON)") },
+                    label = { Text("Password (optional)") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true
                 )
@@ -835,7 +1026,7 @@ fun BackupRestoreScreen(
                 OutlinedTextField(
                     value = pass,
                     onValueChange = { pass = it },
-                    label = { Text("Passphrase (if encrypted)") },
+                    label = { Text("Password (if protected)") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true
                 )
@@ -865,7 +1056,7 @@ fun AboutScreen(onBack: () -> Unit) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("About Messages") },
+                title = { Text("Messages") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
@@ -878,49 +1069,21 @@ fun AboutScreen(onBack: () -> Unit) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .verticalScroll(rememberScrollState())
                 .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Card(
-                shape = MaterialTheme.shapes.large,
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(20.dp)) {
-                    Text("Messages", style = MaterialTheme.typography.headlineSmall)
-                    Text("Version 1.0.0", style = MaterialTheme.typography.labelLarge)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        "A privacy-first, offline-native Android SMS client built with Kotlin, Jetpack Compose, Material 3, Room, and Android Telephony APIs.",
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                }
-            }
-
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Privacy Guarantees", style = MaterialTheme.typography.titleSmall)
-                    Text("• Zero internet permission — cannot transmit your messages off-device", style = MaterialTheme.typography.bodySmall)
-                    Text("• OTP codes are detected in memory and never logged or uploaded", style = MaterialTheme.typography.bodySmall)
-                    Text("• System SMS Provider remains the single authoritative message store", style = MaterialTheme.typography.bodySmall)
-                }
-            }
-
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Platform Limitations", style = MaterialTheme.typography.titleSmall)
-                    Text("• Android requires Default SMS App role to receive SMS_DELIVER, mark messages read, delete system SMS, or restore backups into the SMS provider.", style = MaterialTheme.typography.bodySmall)
-                    Text("• MMS media attachments and RCS chats are not included in this SMS-focused build; a compliant WAP_PUSH_DELIVER stub is registered for role eligibility.", style = MaterialTheme.typography.bodySmall)
-                    Text("• Spam detection uses local rules and heuristics rather than carrier network intelligence.", style = MaterialTheme.typography.bodySmall)
-                }
-            }
+            Text("Messages", style = MaterialTheme.typography.headlineSmall)
+            Text(
+                "Version 1.0.0",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
+}
+
+private tailrec fun Context.findFragmentActivity(): FragmentActivity? = when (this) {
+    is FragmentActivity -> this
+    is ContextWrapper -> baseContext.findFragmentActivity()
+    else -> null
 }

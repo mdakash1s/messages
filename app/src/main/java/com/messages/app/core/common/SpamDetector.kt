@@ -3,12 +3,15 @@ package com.messages.app.core.common
 import com.messages.app.domain.model.BlockedNumber
 import com.messages.app.domain.model.SpamAssessment
 import com.messages.app.domain.model.SpamRule
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Local on-device spam & blocked-sender evaluator.
  * Uses user rules + local pattern heuristics (no cloud/carrier claim).
  */
 object SpamDetector {
+
+    private val compiledRegexCache = ConcurrentHashMap<String, Regex>()
 
     private val SHORTENED_URL_REGEX = Regex(
         "https?://(?:bit\\.ly|tinyurl\\.com|t\\.co|goo\\.gl|ow\\.ly|is\\.gd|cutt\\.ly|rb\\.gy|shorturl\\.at)/\\S+",
@@ -29,22 +32,25 @@ object SpamDetector {
         body: String,
         blockedNumbers: List<BlockedNumber>,
         customRules: List<SpamRule>,
-        heuristicsEnabled: Boolean = true
+        heuristicsEnabled: Boolean = true,
+        isBlockedKnown: Boolean? = null
     ): SpamAssessment {
         val reasons = mutableListOf<String>()
         var score = 0f
 
-        val senderKey = PhoneNumberNormalizer.matchingKey(sender)
-        val isBlocked = blockedNumbers.any {
-            PhoneNumberNormalizer.matchingKey(it.normalizedNumber) == senderKey && senderKey.isNotEmpty()
+        val isBlocked = isBlockedKnown ?: run {
+            val senderKey = PhoneNumberNormalizer.matchingKey(sender)
+            senderKey.isNotEmpty() && blockedNumbers.any {
+                PhoneNumberNormalizer.matchingKey(it.normalizedNumber) == senderKey
+            }
         }
         if (isBlocked) {
             reasons.add("Sender is in your blocked list")
             score += 1.0f
         }
 
-        // Custom user-defined rules
-        customRules.filter { it.isEnabled && it.pattern.isNotBlank() }.forEach { rule ->
+        for (rule in customRules) {
+            if (!rule.isEnabled || rule.pattern.isBlank()) continue
             val matchedSender = rule.matchSender && matchesRule(sender, rule)
             val matchedBody = rule.matchBody && matchesRule(body, rule)
             if (matchedSender || matchedBody) {
@@ -54,7 +60,6 @@ object SpamDetector {
         }
 
         if (heuristicsEnabled && body.isNotBlank()) {
-            // Skip heuristic flagging if it looks like a legitimate OTP message without suspicious URLs
             val hasOtp = OtpDetector.extractOtp(body) != null
             val hasShortUrl = SHORTENED_URL_REGEX.containsMatchIn(body)
             val hasAnyUrl = ANY_URL_REGEX.containsMatchIn(body)
@@ -80,15 +85,20 @@ object SpamDetector {
         return SpamAssessment(
             isSpam = clamped >= 0.7f,
             confidence = clamped,
-            reasons = reasons.distinct()
+            reasons = if (reasons.size <= 1) reasons else reasons.distinct()
         )
     }
 
     private fun matchesRule(input: String, rule: SpamRule): Boolean {
         if (input.isBlank()) return false
         return if (rule.isRegex) {
-            runCatching { Regex(rule.pattern, RegexOption.IGNORE_CASE).containsMatchIn(input) }
-                .getOrDefault(false)
+            val cached = compiledRegexCache[rule.pattern] ?: runCatching {
+                Regex(rule.pattern, RegexOption.IGNORE_CASE)
+            }.getOrNull()?.also { compiled ->
+                if (compiledRegexCache.size > 128) compiledRegexCache.clear()
+                compiledRegexCache[rule.pattern] = compiled
+            }
+            cached?.containsMatchIn(input) == true
         } else {
             input.contains(rule.pattern, ignoreCase = true)
         }

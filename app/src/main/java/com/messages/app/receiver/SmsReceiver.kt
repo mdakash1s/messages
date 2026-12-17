@@ -3,6 +3,7 @@ package com.messages.app.receiver
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.provider.Telephony
 import android.telephony.SubscriptionManager
 import com.messages.app.core.common.OtpDetector
@@ -44,7 +45,12 @@ class SmsReceiver : BroadcastReceiver() {
 
         val subscriptionId = intent.extras?.let { extras ->
             val sub = extras.getInt("subscription", -1)
-            if (sub > 0) sub else extras.getInt(SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX, -1)
+            when {
+                sub > 0 -> sub
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ->
+                    extras.getInt(SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX, -1)
+                else -> -1
+            }
         } ?: -1
 
         val pendingResult = goAsync()

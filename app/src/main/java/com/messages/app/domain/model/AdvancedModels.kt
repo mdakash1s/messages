@@ -62,18 +62,36 @@ enum class NotificationPrivacy(val label: String, val description: String) {
     HIDDEN_CONTENT("Hide sender and content", "Shows only that a new message arrived")
 }
 
+val DEFAULT_QUICK_REPLIES = listOf(
+    "On my way!",
+    "I'll call you right back",
+    "Okay, got it 👍",
+    "Thank you!",
+    "Busy right now, text later",
+    "Call me when free"
+)
+
 data class UserPreferences(
     val onboardingCompleted: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColorEnabled: Boolean = true,
+    val amoledBlackEnabled: Boolean = false,
     val accentPalette: AccentPalette = AccentPalette.COBALT_BLUE,
+    val chatFontScale: Float = 1.0f,
     val defaultSimSubscriptionId: Int = -1,
     val notificationsEnabled: Boolean = true,
     val notificationPrivacy: NotificationPrivacy = NotificationPrivacy.FULL,
     val deliveryReportsEnabled: Boolean = true,
     val spamFilterEnabled: Boolean = true,
-    val otpAutoHighlightEnabled: Boolean = true
-)
+    val otpAutoHighlightEnabled: Boolean = true,
+    val appLockEnabled: Boolean = false,
+    val appLockTimeoutSeconds: Int = 0,
+    val appPinHash: String? = null,
+    val appPinSalt: String? = null,
+    val quickReplyTemplates: List<String> = DEFAULT_QUICK_REPLIES
+) {
+    val hasAppPin: Boolean get() = !appPinHash.isNullOrBlank() && !appPinSalt.isNullOrBlank()
+}
 
 data class BackupRestoreSummary(
     val conversationsCount: Int,

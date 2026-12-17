@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
@@ -92,4 +93,27 @@ interface MessageStatusOverlayDao {
 
     @Query("DELETE FROM message_status_overlays WHERE smsId = :smsId")
     suspend fun deleteBySmsId(smsId: Long)
+}
+
+@Dao
+interface CachedConversationDao {
+    @Query("SELECT * FROM cached_conversations ORDER BY isPinned DESC, timestamp DESC")
+    fun observeAll(): Flow<List<CachedConversationEntity>>
+
+    @Query("SELECT * FROM cached_conversations ORDER BY isPinned DESC, timestamp DESC")
+    suspend fun getAll(): List<CachedConversationEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(items: List<CachedConversationEntity>)
+
+    @Query("DELETE FROM cached_conversations")
+    suspend fun clearAll()
+
+    @Transaction
+    suspend fun replaceAll(items: List<CachedConversationEntity>) {
+        clearAll()
+        if (items.isNotEmpty()) {
+            upsertAll(items)
+        }
+    }
 }

@@ -62,23 +62,23 @@ object PermissionAndRoleHelper {
             true
         }
 
-    fun canScheduleExactAlarms(context: Context): Boolean {
+    fun canScheduleExactAlarms(context: Context): Boolean = runCatching {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return false
-        return alarmManager.canScheduleExactAlarms()
-    }
+        alarmManager.canScheduleExactAlarms()
+    }.getOrDefault(true)
 
-    fun isDefaultSmsApp(context: Context): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+    fun isDefaultSmsApp(context: Context): Boolean = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val roleManager = context.getSystemService(RoleManager::class.java)
             roleManager?.isRoleHeld(RoleManager.ROLE_SMS) == true
         } else {
             Telephony.Sms.getDefaultSmsPackage(context) == context.packageName
         }
-    }
+    }.getOrDefault(false)
 
-    fun createRequestDefaultSmsIntent(context: Context): Intent? {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+    fun createRequestDefaultSmsIntent(context: Context): Intent? = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val roleManager = context.getSystemService(RoleManager::class.java)
             if (roleManager != null && roleManager.isRoleAvailable(RoleManager.ROLE_SMS)) {
                 roleManager.createRequestRoleIntent(RoleManager.ROLE_SMS)
@@ -90,7 +90,7 @@ object PermissionAndRoleHelper {
                 putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, context.packageName)
             }
         }
-    }
+    }.getOrNull()
 
     fun snapshot(context: Context): AppPermissionState = AppPermissionState(
         hasReadSms = isPermissionGranted(context, Manifest.permission.READ_SMS),

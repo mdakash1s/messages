@@ -3,6 +3,17 @@ package com.messages.app.core.common
 object PhoneNumberNormalizer {
 
     private val NON_PHONE_CHARS = Regex("[\\s\\-().]")
+    private const val CACHE_CAPACITY = 2048
+
+    private val normalizeCache = object : LinkedHashMap<String, String>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+            size > CACHE_CAPACITY
+    }
+
+    private val matchingKeyCache = object : LinkedHashMap<String, String>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+            size > CACHE_CAPACITY
+    }
 
     /**
      * Normalizes an address for storage and comparison.
@@ -11,15 +22,26 @@ object PhoneNumberNormalizer {
      */
     fun normalize(raw: String?): String {
         if (raw.isNullOrBlank()) return ""
+        synchronized(normalizeCache) {
+            normalizeCache[raw]?.let { return it }
+        }
         val trimmed = raw.trim()
         val hasLetters = trimmed.any { it.isLetter() }
-        if (hasLetters) {
-            return trimmed.uppercase()
+        val result = if (hasLetters) {
+            trimmed.uppercase()
+        } else {
+            val hasPlus = trimmed.startsWith("+")
+            val digits = trimmed.filter { it.isDigit() }
+            when {
+                digits.isEmpty() -> trimmed
+                hasPlus -> "+$digits"
+                else -> digits
+            }
         }
-        val hasPlus = trimmed.startsWith("+")
-        val digits = trimmed.filter { it.isDigit() }
-        if (digits.isEmpty()) return trimmed
-        return if (hasPlus) "+$digits" else digits
+        synchronized(normalizeCache) {
+            normalizeCache[raw] = result
+        }
+        return result
     }
 
     /**
@@ -27,15 +49,23 @@ object PhoneNumberNormalizer {
      * and "0015551234567", while keeping shortcodes and alphanumeric senders distinct.
      */
     fun matchingKey(raw: String?): String {
-        val normalized = normalize(raw)
-        if (normalized.isEmpty()) return ""
-        if (normalized.any { it.isLetter() }) return normalized
-        val digitsOnly = normalized.filter { it.isDigit() }
-        return if (digitsOnly.length >= 10) {
-            digitsOnly.takeLast(10)
-        } else {
-            digitsOnly
+        if (raw.isNullOrBlank()) return ""
+        synchronized(matchingKeyCache) {
+            matchingKeyCache[raw]?.let { return it }
         }
+        val normalized = normalize(raw)
+        val result = when {
+            normalized.isEmpty() -> ""
+            normalized.any { it.isLetter() } -> normalized
+            else -> {
+                val digitsOnly = normalized.filter { it.isDigit() }
+                if (digitsOnly.length >= 10) digitsOnly.takeLast(10) else digitsOnly
+            }
+        }
+        synchronized(matchingKeyCache) {
+            matchingKeyCache[raw] = result
+        }
+        return result
     }
 
     fun areSameAddress(a: String?, b: String?): Boolean {

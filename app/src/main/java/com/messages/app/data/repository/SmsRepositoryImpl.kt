@@ -12,6 +12,7 @@ import com.messages.app.core.common.SmsBackupSerializer.toBackupRecord
 import com.messages.app.core.common.SpamDetector
 import com.messages.app.data.contacts.ContactsDataSource
 import com.messages.app.data.database.BlockedNumberEntity
+import com.messages.app.data.database.CachedConversationEntity
 import com.messages.app.data.database.ConversationStateEntity
 import com.messages.app.data.database.MessageStatusOverlayEntity
 import com.messages.app.data.database.MessagesDatabase
@@ -34,14 +35,22 @@ import com.messages.app.domain.model.SpamRule
 import com.messages.app.domain.model.UserPreferences
 import com.messages.app.domain.repository.SettingsRepository
 import com.messages.app.domain.repository.SmsRepository
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.transformLatest
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class SmsRepositoryImpl(
     private val context: Context,
     private val database: MessagesDatabase,
@@ -57,13 +66,31 @@ class SmsRepositoryImpl(
     private val spamRuleDao = database.spamRuleDao()
     private val scheduledSmsDao = database.scheduledSmsDao()
     private val statusOverlayDao = database.messageStatusOverlayDao()
+    private val cachedConversationDao = database.cachedConversationDao()
+
+    private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var lastSyncedEntities: List<CachedConversationEntity>? = null
+
+    private val progressiveRawSummariesFlow: Flow<List<RawConversationSummary>> =
+        systemSmsDataSource.observeSmsChanges()
+            .transformLatest {
+                val recent = systemSmsDataSource.loadRecentRawConversations(limitMessagesScan = 350)
+                if (recent.isNotEmpty()) {
+                    emit(recent)
+                }
+                val full = systemSmsDataSource.loadRawConversations(limitMessagesScan = 5000)
+                if (full != recent || recent.isEmpty()) {
+                    emit(full)
+                }
+            }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.IO)
 
     override fun observeConversations(): Flow<List<Conversation>> {
-        val smsRefreshFlow = systemSmsDataSource.observeSmsChanges()
-            .map { systemSmsDataSource.loadRawConversations() }
-
-        return combine(
-            smsRefreshFlow,
+        val liveMergedFlow = combine(
+            progressiveRawSummariesFlow,
             contactsDataSource.observeContacts(),
             conversationStateDao.observeAll(),
             blockedNumberDao.observeAll(),
@@ -82,52 +109,105 @@ class SmsRepositoryImpl(
             val ruleEntities = flows[4] as List<SpamRuleEntity>
             val prefs = flows[5] as UserPreferences
 
-            val contactByKey = contacts.associateBy { PhoneNumberNormalizer.matchingKey(it.phoneNumber) }
-            val stateByKey = states.associateBy { it.addressKey }
-            val blocked = blockedEntities.map { it.toDomain() }
-            val blockedKeys = blocked.map { PhoneNumberNormalizer.matchingKey(it.normalizedNumber) }.toSet()
-            val rules = ruleEntities.map { it.toDomain() }
-
-            rawConversations.map { raw ->
-                val matchKey = addressStateKey(raw.address, raw.threadId)
-                val contact = contactByKey[PhoneNumberNormalizer.matchingKey(raw.address)]
-                val state = stateByKey[matchKey]
-                val isBlocked = PhoneNumberNormalizer.matchingKey(raw.address) in blockedKeys
-
-                val autoSpam = if (state?.explicitlyMarkedNotSpam == true) {
-                    false
-                } else {
-                    SpamDetector.evaluate(
-                        sender = raw.address,
-                        body = raw.latestBody,
-                        blockedNumbers = blocked,
-                        customRules = rules,
-                        heuristicsEnabled = prefs.spamFilterEnabled
-                    ).isSpam
-                }
-
-                Conversation(
-                    threadId = raw.threadId,
-                    address = raw.address,
-                    normalizedAddress = raw.normalizedAddress,
-                    contactName = contact?.displayName,
-                    contactPhotoUri = contact?.photoUri,
-                    snippet = raw.latestBody,
-                    timestamp = raw.latestTimestamp,
-                    unreadCount = raw.unreadCount,
-                    messageCount = raw.messageCount,
-                    isArchived = state?.isArchived ?: false,
-                    isPinned = state?.isPinned ?: false,
-                    isSpam = (state?.isSpam ?: false) || autoSpam || isBlocked,
-                    isBlocked = isBlocked,
-                    lastSubscriptionId = raw.lastSubscriptionId,
-                    detectedOtp = if (prefs.otpAutoHighlightEnabled) raw.detectedOtp else null
-                )
-            }.sortedWith(
-                compareByDescending<Conversation> { it.isPinned }
-                    .thenByDescending { it.timestamp }
+            mergeConversations(
+                rawConversations = rawConversations,
+                contacts = contacts,
+                states = states,
+                blockedEntities = blockedEntities,
+                ruleEntities = ruleEntities,
+                prefs = prefs
             )
-        }.flowOn(Dispatchers.IO)
+        }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+
+        return flow {
+            val cached = withContext(Dispatchers.IO) {
+                cachedConversationDao.getAll().map { it.toDomain() }
+            }
+            if (cached.isNotEmpty()) {
+                emit(cached)
+            }
+            liveMergedFlow.collect { fresh ->
+                emit(fresh)
+                val entities = fresh.map { it.toCacheEntity() }
+                if (entities != lastSyncedEntities) {
+                    lastSyncedEntities = entities
+                    syncScope.launch {
+                        runCatching { cachedConversationDao.replaceAll(entities) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun mergeConversations(
+        rawConversations: List<RawConversationSummary>,
+        contacts: List<ContactInfo>,
+        states: List<ConversationStateEntity>,
+        blockedEntities: List<BlockedNumberEntity>,
+        ruleEntities: List<SpamRuleEntity>,
+        prefs: UserPreferences
+    ): List<Conversation> {
+        if (rawConversations.isEmpty()) return emptyList()
+
+        val contactByKey = HashMap<String, ContactInfo>(contacts.size)
+        for (contact in contacts) {
+            val key = PhoneNumberNormalizer.matchingKey(contact.phoneNumber)
+            if (key.isNotEmpty() && !contactByKey.containsKey(key)) {
+                contactByKey[key] = contact
+            }
+        }
+        val stateByKey = states.associateBy { it.addressKey }
+        val blocked = blockedEntities.map { it.toDomain() }
+        val blockedKeys = HashSet<String>(blocked.size)
+        for (entry in blocked) {
+            val k = PhoneNumberNormalizer.matchingKey(entry.normalizedNumber)
+            if (k.isNotEmpty()) blockedKeys.add(k)
+        }
+        val rules = ruleEntities.map { it.toDomain() }
+
+        return rawConversations.map { raw ->
+            val senderKey = PhoneNumberNormalizer.matchingKey(raw.address)
+            val matchKey = senderKey.ifBlank { "thread:${raw.threadId}" }
+            val contact = if (senderKey.isNotEmpty()) contactByKey[senderKey] else null
+            val state = stateByKey[matchKey]
+            val isBlocked = senderKey.isNotEmpty() && senderKey in blockedKeys
+
+            val autoSpam = if (state?.explicitlyMarkedNotSpam == true) {
+                false
+            } else {
+                SpamDetector.evaluate(
+                    sender = raw.address,
+                    body = raw.latestBody,
+                    blockedNumbers = blocked,
+                    customRules = rules,
+                    heuristicsEnabled = prefs.spamFilterEnabled,
+                    isBlockedKnown = isBlocked
+                ).isSpam
+            }
+
+            Conversation(
+                threadId = raw.threadId,
+                address = raw.address,
+                normalizedAddress = raw.normalizedAddress,
+                contactName = contact?.displayName,
+                contactPhotoUri = contact?.photoUri,
+                snippet = raw.latestBody,
+                timestamp = raw.latestTimestamp,
+                unreadCount = raw.unreadCount,
+                messageCount = raw.messageCount,
+                isArchived = state?.isArchived ?: false,
+                isPinned = state?.isPinned ?: false,
+                isSpam = (state?.isSpam ?: false) || autoSpam || isBlocked,
+                isBlocked = isBlocked,
+                lastSubscriptionId = raw.lastSubscriptionId,
+                detectedOtp = if (prefs.otpAutoHighlightEnabled) raw.detectedOtp else null
+            )
+        }.sortedWith(
+            compareByDescending<Conversation> { it.isPinned }
+                .thenByDescending { it.timestamp }
+        )
     }
 
     override fun observeMessages(threadId: Long, addressFallback: String?): Flow<List<SmsMessage>> {
@@ -148,7 +228,7 @@ class SmsRepositoryImpl(
                     subscriptionId = effectiveSubId,
                     errorCode = overlay?.errorCode ?: msg.errorCode,
                     detectedOtp = if (prefs.otpAutoHighlightEnabled && msg.isIncoming) {
-                        OtpDetector.extractOtp(msg.body)
+                        msg.detectedOtp ?: OtpDetector.extractOtp(msg.body)
                     } else null
                 )
             }
@@ -184,12 +264,17 @@ class SmsRepositoryImpl(
 
     override fun getActiveSims(): List<SimInfo> = simInfoProvider.getActiveSims()
 
+    override fun refreshConversations() {
+        systemSmsDataSource.notifyLocalSmsChange()
+    }
+
     override suspend fun searchConversationsAndMessages(
         query: String
     ): Pair<List<Conversation>, List<SmsMessage>> = withContext(Dispatchers.IO) {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return@withContext emptyList<Conversation>() to emptyList()
-        val allConversations = observeConversations().first()
+        val cached = cachedConversationDao.getAll().map { it.toDomain() }
+        val allConversations = if (cached.isNotEmpty()) cached else observeConversations().first()
         val matchedConversations = allConversations.filter { conv ->
             conv.displayTitle.contains(trimmed, ignoreCase = true) ||
                 conv.address.contains(trimmed, ignoreCase = true) ||
@@ -386,9 +471,10 @@ class SmsRepositoryImpl(
                 scheduledMessages = scheduled
             )
             val plainJson = SmsBackupSerializer.toJson(doc)
-            val useEncryption = !passphrase.isNullOrBlank()
-            val outputContent = if (useEncryption) {
-                SmsBackupCrypto.encrypt(plainJson, passphrase!!)
+            val nonBlankPassphrase = passphrase?.takeIf { it.isNotBlank() }
+            val useEncryption = nonBlankPassphrase != null
+            val outputContent = if (nonBlankPassphrase != null) {
+                SmsBackupCrypto.encrypt(plainJson, nonBlankPassphrase)
             } else {
                 plainJson
             }
@@ -549,6 +635,42 @@ class SmsRepositoryImpl(
         val key = PhoneNumberNormalizer.matchingKey(address)
         return key.ifBlank { "thread:$threadId" }
     }
+
+    private fun CachedConversationEntity.toDomain() = Conversation(
+        threadId = threadId,
+        address = address,
+        normalizedAddress = normalizedAddress,
+        contactName = contactName,
+        contactPhotoUri = contactPhotoUri,
+        snippet = snippet,
+        timestamp = timestamp,
+        unreadCount = unreadCount,
+        messageCount = messageCount,
+        isArchived = isArchived,
+        isPinned = isPinned,
+        isSpam = isSpam,
+        isBlocked = isBlocked,
+        lastSubscriptionId = lastSubscriptionId,
+        detectedOtp = detectedOtp
+    )
+
+    private fun Conversation.toCacheEntity() = CachedConversationEntity(
+        threadId = threadId,
+        address = address,
+        normalizedAddress = normalizedAddress,
+        contactName = contactName,
+        contactPhotoUri = contactPhotoUri,
+        snippet = snippet,
+        timestamp = timestamp,
+        unreadCount = unreadCount,
+        messageCount = messageCount,
+        isArchived = isArchived,
+        isPinned = isPinned,
+        isSpam = isSpam,
+        isBlocked = isBlocked,
+        lastSubscriptionId = lastSubscriptionId,
+        detectedOtp = detectedOtp
+    )
 
     private fun BlockedNumberEntity.toDomain() = BlockedNumber(
         normalizedNumber = normalizedNumber,

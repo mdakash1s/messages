@@ -5,9 +5,16 @@
 
 -repackageclasses 'o'
 
-# Room Database constructor
+# Room Database, Entities, and DAOs
 -keepclassmembers class * extends androidx.room.RoomDatabase {
     <init>();
+}
+-keep class com.messages.app.data.database.** { *; }
+
+# Domain enums persisted via name/valueOf
+-keepclassmembers enum com.messages.app.domain.model.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
 }
 
 # Android manifest components
