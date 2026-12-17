@@ -14,7 +14,7 @@ object MessagesRoutes {
     const val SETTINGS = "settings"
 
     // Secondary Screens
-    const val CONVERSATION = "conversation/{threadId}/{address}"
+    const val CONVERSATION = "conversation/{threadId}?address={address}"
     const val NEW_MESSAGE = "new_message"
     const val CONTACT_PICKER = "contact_picker"
     const val SEARCH = "search"
@@ -28,8 +28,10 @@ object MessagesRoutes {
     const val SETTINGS_BACKUP = "settings_backup"
     const val SETTINGS_ABOUT = "settings_about"
 
-    fun conversation(threadId: Long, address: String): String =
-        "conversation/$threadId/${Uri.encode(address)}"
+    fun conversation(threadId: Long, address: String): String {
+        val safeAddress = address.trim().ifBlank { "unknown" }
+        return "conversation/$threadId?address=${Uri.encode(safeAddress)}"
+    }
 
     fun messageDetails(messageId: Long): String =
         "message_details/$messageId"

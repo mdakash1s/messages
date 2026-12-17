@@ -11,7 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -27,11 +27,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,14 +53,6 @@ fun NewMessageScreen(
     onRequestContactsPermission: () -> Unit,
     onBack: () -> Unit
 ) {
-    var requestedContactsOnce by remember { mutableStateOf(false) }
-    LaunchedEffect(hasContactsPermission) {
-        if (!hasContactsPermission && !requestedContactsOnce) {
-            requestedContactsOnce = true
-            onRequestContactsPermission()
-        }
-    }
-
     Scaffold(
         topBar = {
             TopAppBar(
@@ -176,7 +163,10 @@ fun NewMessageScreen(
                     contentPadding = PaddingValues(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    items(uiState.contacts, key = { "${it.id}_${it.normalizedNumber}" }) { contact ->
+                    itemsIndexed(
+                        items = uiState.contacts,
+                        key = { index, it -> "${it.id}_${it.normalizedNumber}_$index" }
+                    ) { _, contact ->
                         ContactListRow(
                             contact = contact,
                             onClick = { onSelectRecipient(contact.phoneNumber) }
@@ -264,7 +254,10 @@ fun ContactPickerScreen(
                     contentPadding = PaddingValues(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    items(uiState.contacts, key = { "${it.id}_${it.normalizedNumber}" }) { contact ->
+                    itemsIndexed(
+                        items = uiState.contacts,
+                        key = { index, it -> "${it.id}_${it.normalizedNumber}_$index" }
+                    ) { _, contact ->
                         ContactListRow(
                             contact = contact,
                             onClick = { onContactPicked(contact) }

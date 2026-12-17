@@ -23,7 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -626,11 +626,13 @@ fun ConversationScreen(
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    items(
+                    itemsIndexed(
                         items = messageUiItems,
-                        key = { it.message.id },
-                        contentType = { "message_bubble" }
-                    ) { item ->
+                        key = { index, item ->
+                            if (item.message.id > 0L) "${item.message.id}_$index" else "neg_${index}_${item.message.timestamp}"
+                        },
+                        contentType = { _, _ -> "message_bubble" }
+                    ) { _, item ->
                         val message = item.message
                         Column(modifier = Modifier.animateItem()) {
                             if (item.dateHeader != null) {

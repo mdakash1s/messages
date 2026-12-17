@@ -80,7 +80,7 @@ class SmsRepositoryImpl(
                 if (recent.isNotEmpty()) {
                     emit(recent)
                 }
-                val full = systemSmsDataSource.loadRawConversations(limitMessagesScan = 5000)
+                val full = systemSmsDataSource.loadRawConversations(limitMessagesScan = 10_000)
                 if (full != recent || recent.isEmpty()) {
                     emit(full)
                 }
@@ -266,6 +266,7 @@ class SmsRepositoryImpl(
 
     override fun refreshConversations() {
         systemSmsDataSource.notifyLocalSmsChange()
+        contactsDataSource.notifyContactsChanged()
     }
 
     override suspend fun searchConversationsAndMessages(

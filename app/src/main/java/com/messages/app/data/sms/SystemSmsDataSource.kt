@@ -94,24 +94,20 @@ class SystemSmsDataSource(
     }.flowOn(Dispatchers.IO)
 
     suspend fun loadRecentRawConversations(limitMessagesScan: Int = 350): List<RawConversationSummary> =
-        loadRawConversations(limitMessagesScan = limitMessagesScan, useQueryLimit = true)
+        loadRawConversations(limitMessagesScan = limitMessagesScan)
 
     suspend fun loadRawConversations(
-        limitMessagesScan: Int = 5000,
-        useQueryLimit: Boolean = false
+        limitMessagesScan: Int = 10_000
     ): List<RawConversationSummary> =
         withContext(Dispatchers.IO) {
-            if (!PermissionAndRoleHelper.hasCoreSmsPermissions(context) &&
-                !PermissionAndRoleHelper.isPermissionGranted(context, android.Manifest.permission.READ_SMS)
-            ) {
+            if (!PermissionAndRoleHelper.canReadSms(context)) {
                 return@withContext emptyList()
             }
 
             val summaries = LinkedHashMap<Long, MutableConversationAcc>()
             querySmsCursor(
                 projection = conversationScanProjection(),
-                fallbackProjection = CONVERSATION_SCAN_PROJECTION_BASE,
-                limit = if (useQueryLimit) limitMessagesScan else null
+                fallbackProjection = CONVERSATION_SCAN_PROJECTION_BASE
             )?.use { cursor ->
                 val colThread = cursor.getColumnIndex(Telephony.Sms.THREAD_ID)
                 val colAddress = cursor.getColumnIndex(Telephony.Sms.ADDRESS)
@@ -124,21 +120,27 @@ class SystemSmsDataSource(
                 var scanned = 0
                 while (cursor.moveToNext() && scanned < limitMessagesScan) {
                     scanned++
-                    val threadId = if (colThread >= 0) cursor.getLong(colThread) else -1L
-                    if (threadId <= 0L) continue
+                    val rawThreadId = if (colThread >= 0 && !cursor.isNull(colThread)) cursor.getLong(colThread) else -1L
+                    val address = if (colAddress >= 0 && !cursor.isNull(colAddress)) cursor.getString(colAddress).orEmpty() else ""
+                    val effectiveThreadId = if (rawThreadId > 0L) {
+                        rawThreadId
+                    } else if (address.isNotBlank()) {
+                        syntheticThreadId(address)
+                    } else {
+                        continue
+                    }
 
-                    val address = if (colAddress >= 0) cursor.getString(colAddress).orEmpty() else ""
-                    val body = if (colBody >= 0) cursor.getString(colBody).orEmpty() else ""
-                    val date = if (colDate >= 0) cursor.getLong(colDate) else 0L
-                    val isRead = if (colRead >= 0) cursor.getInt(colRead) == 1 else true
-                    val type = if (colType >= 0) cursor.getInt(colType) else Telephony.Sms.MESSAGE_TYPE_INBOX
-                    val subId = if (colSubId >= 0) cursor.getInt(colSubId) else -1
+                    val body = if (colBody >= 0 && !cursor.isNull(colBody)) cursor.getString(colBody).orEmpty() else ""
+                    val date = if (colDate >= 0 && !cursor.isNull(colDate)) cursor.getLong(colDate) else 0L
+                    val isRead = if (colRead >= 0 && !cursor.isNull(colRead)) cursor.getInt(colRead) == 1 else true
+                    val type = if (colType >= 0 && !cursor.isNull(colType)) cursor.getInt(colType) else Telephony.Sms.MESSAGE_TYPE_INBOX
+                    val subId = if (colSubId >= 0 && !cursor.isNull(colSubId)) cursor.getInt(colSubId) else -1
                     val isIncoming = type == Telephony.Sms.MESSAGE_TYPE_INBOX
 
-                    val acc = summaries[threadId]
+                    val acc = summaries[effectiveThreadId]
                     if (acc == null) {
-                        summaries[threadId] = MutableConversationAcc(
-                            threadId = threadId,
+                        summaries[effectiveThreadId] = MutableConversationAcc(
+                            threadId = effectiveThreadId,
                             address = address,
                             normalizedAddress = PhoneNumberNormalizer.normalize(address),
                             latestBody = body,
@@ -154,53 +156,64 @@ class SystemSmsDataSource(
                         if (!isRead && isIncoming) {
                             acc.unreadCount += 1
                         }
-                        if (acc.address.isBlank() && address.isNotBlank()) {
+                        if (date > acc.latestTimestamp) {
+                            acc.latestBody = body
+                            acc.latestTimestamp = date
+                            acc.latestIsIncoming = isIncoming
+                            acc.lastSubscriptionId = subId
+                            acc.detectedOtp = if (isIncoming) OtpDetector.extractOtp(body) else null
+                            if (address.isNotBlank()) {
+                                acc.address = address
+                                acc.normalizedAddress = PhoneNumberNormalizer.normalize(address)
+                            }
+                        } else if (acc.address.isBlank() && address.isNotBlank()) {
                             acc.address = address
                             acc.normalizedAddress = PhoneNumberNormalizer.normalize(address)
                         }
                     }
                 }
             }
-            summaries.values.map { it.toSummary() }
+            summaries.values
+                .map { it.toSummary() }
+                .sortedByDescending { it.latestTimestamp }
         }
 
     suspend fun loadMessagesForThread(threadId: Long, addressFallback: String? = null): List<SmsMessage> =
         withContext(Dispatchers.IO) {
-            if (!PermissionAndRoleHelper.isPermissionGranted(context, android.Manifest.permission.READ_SMS)) {
+            if (!PermissionAndRoleHelper.canReadSms(context)) {
                 return@withContext emptyList()
             }
 
-            val selection: String?
-            val selectionArgs: Array<String>?
-            if (threadId > 0L) {
-                selection = "${Telephony.Sms.THREAD_ID} = ?"
-                selectionArgs = arrayOf(threadId.toString())
-            } else if (!addressFallback.isNullOrBlank()) {
-                selection = "${Telephony.Sms.ADDRESS} = ?"
-                selectionArgs = arrayOf(addressFallback)
-            } else {
-                return@withContext emptyList()
-            }
-
-            val list = mutableListOf<SmsMessage>()
-            queryWithSubIdFallback(
-                uri = Telephony.Sms.CONTENT_URI,
-                projection = messageListProjection(),
-                fallbackProjection = MESSAGE_LIST_PROJECTION_BASE,
-                selection = selection,
-                selectionArgs = selectionArgs,
-                sortOrder = "${Telephony.Sms.DATE} ASC"
-            )?.use { cursor ->
-                val indices = CursorIndices.from(cursor)
-                while (cursor.moveToNext()) {
-                    list.add(cursor.toSmsMessage(indices))
+            fun queryBy(selection: String, selectionArgs: Array<String>): List<SmsMessage> {
+                val list = mutableListOf<SmsMessage>()
+                queryWithSubIdFallback(
+                    uri = Telephony.Sms.CONTENT_URI,
+                    projection = messageListProjection(),
+                    fallbackProjection = MESSAGE_LIST_PROJECTION_BASE,
+                    selection = selection,
+                    selectionArgs = selectionArgs,
+                    sortOrder = "${Telephony.Sms.DATE} ASC"
+                )?.use { cursor ->
+                    val indices = CursorIndices.from(cursor)
+                    while (cursor.moveToNext()) {
+                        list.add(cursor.toSmsMessage(indices))
+                    }
                 }
+                return list.sortedBy { it.timestamp }
             }
-            list
+
+            if (threadId > 0L) {
+                val byThread = queryBy("${Telephony.Sms.THREAD_ID} = ?", arrayOf(threadId.toString()))
+                if (byThread.isNotEmpty()) return@withContext byThread
+            }
+            if (!addressFallback.isNullOrBlank()) {
+                return@withContext queryBy("${Telephony.Sms.ADDRESS} = ?", arrayOf(addressFallback))
+            }
+            emptyList()
         }
 
     suspend fun loadMessageById(messageId: Long): SmsMessage? = withContext(Dispatchers.IO) {
-        if (!PermissionAndRoleHelper.isPermissionGranted(context, android.Manifest.permission.READ_SMS)) {
+        if (!PermissionAndRoleHelper.canReadSms(context)) {
             return@withContext null
         }
         queryWithSubIdFallback(
@@ -219,7 +232,7 @@ class SystemSmsDataSource(
         withContext(Dispatchers.IO) {
             val trimmed = query.trim()
             if (trimmed.isEmpty()) return@withContext emptyList()
-            if (!PermissionAndRoleHelper.isPermissionGranted(context, android.Manifest.permission.READ_SMS)) {
+            if (!PermissionAndRoleHelper.canReadSms(context)) {
                 return@withContext emptyList()
             }
             val pattern = "%$trimmed%"
@@ -241,7 +254,7 @@ class SystemSmsDataSource(
         }
 
     suspend fun getAllMessagesForBackup(): List<SmsMessage> = withContext(Dispatchers.IO) {
-        if (!PermissionAndRoleHelper.isPermissionGranted(context, android.Manifest.permission.READ_SMS)) {
+        if (!PermissionAndRoleHelper.canReadSms(context)) {
             return@withContext emptyList()
         }
         val list = mutableListOf<SmsMessage>()
@@ -511,20 +524,8 @@ class SystemSmsDataSource(
 
     private fun querySmsCursor(
         projection: Array<String>,
-        fallbackProjection: Array<String>,
-        limit: Int?
+        fallbackProjection: Array<String>
     ): Cursor? {
-        if (limit != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val bundle = Bundle().apply {
-                putInt(ContentResolver.QUERY_ARG_LIMIT, limit)
-                putStringArray(ContentResolver.QUERY_ARG_SORT_COLUMNS, arrayOf(Telephony.Sms.DATE))
-                putInt(ContentResolver.QUERY_ARG_SORT_DIRECTION, ContentResolver.QUERY_SORT_DIRECTION_DESCENDING)
-            }
-            val fastCursor = runCatching {
-                contentResolver.query(Telephony.Sms.CONTENT_URI, projection, bundle, null)
-            }.getOrNull()
-            if (fastCursor != null) return fastCursor
-        }
         return queryWithSubIdFallback(
             uri = Telephony.Sms.CONTENT_URI,
             projection = projection,
@@ -532,6 +533,13 @@ class SystemSmsDataSource(
             selection = null,
             selectionArgs = null,
             sortOrder = "${Telephony.Sms.DATE} DESC"
+        ) ?: queryWithSubIdFallback(
+            uri = Telephony.Sms.CONTENT_URI,
+            projection = projection,
+            fallbackProjection = fallbackProjection,
+            selection = null,
+            selectionArgs = null,
+            sortOrder = null
         )
     }
 
@@ -551,6 +559,11 @@ class SystemSmsDataSource(
                 contentResolver.query(uri, fallbackProjection, selection, selectionArgs, sortOrder)
             }.getOrNull()
         }
+    }
+
+    private fun syntheticThreadId(address: String): Long {
+        val key = PhoneNumberNormalizer.matchingKey(address).ifBlank { address }
+        return -(kotlin.math.abs(key.hashCode().toLong()) + 1L)
     }
 
     private fun conversationScanProjection(): Array<String> =
@@ -631,13 +644,13 @@ class SystemSmsDataSource(
         val threadId: Long,
         var address: String,
         var normalizedAddress: String,
-        val latestBody: String,
-        val latestTimestamp: Long,
+        var latestBody: String,
+        var latestTimestamp: Long,
         var unreadCount: Int,
         var messageCount: Int,
-        val latestIsIncoming: Boolean,
-        val lastSubscriptionId: Int,
-        val detectedOtp: String?
+        var latestIsIncoming: Boolean,
+        var lastSubscriptionId: Int,
+        var detectedOtp: String?
     ) {
         fun toSummary() = RawConversationSummary(
             threadId = threadId,

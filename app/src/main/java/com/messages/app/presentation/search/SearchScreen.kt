@@ -11,7 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -121,7 +121,10 @@ fun SearchScreen(
                         item(key = "header_convs") {
                             SectionHeader("Conversations (${uiState.conversations.size})")
                         }
-                        items(uiState.conversations, key = { "conv_${it.threadId}" }) { conv ->
+                        itemsIndexed(
+                            items = uiState.conversations,
+                            key = { index, it -> "conv_${it.threadId}_$index" }
+                        ) { _, conv ->
                             SearchConversationRow(conv) {
                                 onOpenConversation(conv.threadId, conv.address)
                             }
@@ -133,7 +136,10 @@ fun SearchScreen(
                             Spacer(modifier = Modifier.height(8.dp))
                             SectionHeader("Messages (${uiState.messages.size})")
                         }
-                        items(uiState.messages, key = { "msg_${it.id}" }) { msg ->
+                        itemsIndexed(
+                            items = uiState.messages,
+                            key = { index, it -> "msg_${it.id}_$index" }
+                        ) { _, msg ->
                             SearchMessageRow(
                                 message = msg,
                                 formattedTime = DateTimeFormatter.formatConversationTime(context, msg.timestamp),
@@ -147,7 +153,10 @@ fun SearchScreen(
                             Spacer(modifier = Modifier.height(8.dp))
                             SectionHeader("Contacts (${uiState.contacts.size})")
                         }
-                        items(uiState.contacts, key = { "c_${it.id}_${it.normalizedNumber}" }) { contact ->
+                        itemsIndexed(
+                            items = uiState.contacts,
+                            key = { index, it -> "c_${it.id}_${it.normalizedNumber}_$index" }
+                        ) { _, contact ->
                             ContactListRow(contact = contact) {
                                 onOpenConversation(-1L, contact.phoneNumber)
                             }

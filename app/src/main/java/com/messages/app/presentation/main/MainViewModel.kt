@@ -165,9 +165,13 @@ class MainViewModel(
             }
             _permissionState.value = perms
             _activeSims.value = sims
-            if ((!prevPerms.hasCoreSmsPermissions && perms.hasCoreSmsPermissions) ||
-                (!prevPerms.hasReadContacts && perms.hasReadContacts)
-            ) {
+            val shouldRefresh = (!prevPerms.canReadSms && perms.canReadSms) ||
+                (!prevPerms.hasReadSms && perms.hasReadSms) ||
+                (!prevPerms.isDefaultSmsApp && perms.isDefaultSmsApp) ||
+                (!prevPerms.hasCoreSmsPermissions && perms.hasCoreSmsPermissions) ||
+                (!prevPerms.hasReadContacts && perms.hasReadContacts) ||
+                (perms.canReadSms && uiState.value.inboxConversations.isEmpty())
+            if (shouldRefresh) {
                 smsRepository.refreshConversations()
             }
         }

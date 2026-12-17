@@ -83,6 +83,7 @@ import com.messages.app.core.ui.EmptyStateView
 import com.messages.app.core.ui.MessagesIcons
 import com.messages.app.core.ui.OtpQuickCopyPill
 import com.messages.app.core.ui.SimPillBadge
+import com.messages.app.core.ui.SmsAccessRequiredBanner
 import com.messages.app.core.ui.copyToClipboard
 import com.messages.app.domain.model.Conversation
 import com.messages.app.domain.model.SimInfo
@@ -118,11 +119,44 @@ fun InboxScreen(
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var pendingDeleteConversation by remember { mutableStateOf<Conversation?>(null) }
     var requestedPermissionsOnce by remember { mutableStateOf(false) }
+    var userClickedAllowSms by remember { mutableStateOf(false) }
+
+    val roleLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        onRefreshRoleAndPermissions()
+    }
+
+    val openAppSettings: () -> Unit = {
+        runCatching {
+            context.startActivity(PermissionAndRoleHelper.createAppDetailsSettingsIntent(context))
+        }.onFailure {
+            onShowMessage("Open phone Settings > Apps > Messages to allow SMS access")
+        }
+    }
+
+    val requestDefaultSms: () -> Unit = {
+        val intent = PermissionAndRoleHelper.createRequestDefaultSmsIntent(context)
+        if (intent != null) {
+            runCatching { roleLauncher.launch(intent) }.onFailure { openAppSettings() }
+        } else {
+            openAppSettings()
+        }
+    }
 
     val permissionsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) {
+    ) { results ->
         onRefreshRoleAndPermissions()
+        val readGranted = results[android.Manifest.permission.READ_SMS] == true ||
+            PermissionAndRoleHelper.canReadSms(context)
+        if (userClickedAllowSms && !readGranted) {
+            userClickedAllowSms = false
+            onShowMessage("If SMS permission is restricted, allow Restricted settings in App Info or set as Default SMS.")
+            openAppSettings()
+        } else {
+            userClickedAllowSms = false
+        }
     }
 
     LaunchedEffect(uiState.isLoading, uiState.permissionState.hasCoreSmsPermissions) {
@@ -132,12 +166,6 @@ fun InboxScreen(
                 permissionsLauncher.launch(PermissionAndRoleHelper.getAllRecommendedPermissions())
             }
         }
-    }
-
-    val roleLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) {
-        onRefreshRoleAndPermissions()
     }
 
     val isMultiSelect = uiState.selectedThreadIds.isNotEmpty()
@@ -263,40 +291,64 @@ fun InboxScreen(
                 }
             }
 
+            val safeConversations = remember(uiState.inboxConversations) {
+                uiState.inboxConversations.distinctBy { it.threadId }
+            }
+
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                if (uiState.permissionState.hasCoreSmsPermissions &&
-                    !uiState.permissionState.isDefaultSmsApp &&
+                if (!uiState.permissionState.canReadSms) {
+                    item(key = "sms_access_required_banner", contentType = "banner") {
+                        SmsAccessRequiredBanner(
+                            onSetDefaultSmsClick = requestDefaultSms,
+                            onGrantOrSettingsClick = {
+                                userClickedAllowSms = true
+                                runCatching {
+                                    permissionsLauncher.launch(PermissionAndRoleHelper.getAllRecommendedPermissions())
+                                }.onFailure {
+                                    userClickedAllowSms = false
+                                    openAppSettings()
+                                }
+                            },
+                            modifier = Modifier.padding(bottom = 6.dp)
+                        )
+                    }
+                } else if (!uiState.permissionState.isDefaultSmsApp &&
                     !uiState.bannerDismissedForSession
                 ) {
                     item(key = "default_sms_banner", contentType = "banner") {
                         DefaultSmsBanner(
-                            onSetDefaultClick = {
-                                PermissionAndRoleHelper.createRequestDefaultSmsIntent(context)?.let { intent ->
-                                    runCatching { roleLauncher.launch(intent) }
-                                }
-                            },
+                            onSetDefaultClick = requestDefaultSms,
                             onDismiss = onDismissDefaultBanner,
                             modifier = Modifier.padding(bottom = 6.dp)
                         )
                     }
                 }
 
-                if (uiState.inboxConversations.isEmpty()) {
+                if (safeConversations.isEmpty()) {
                     item(key = "empty_inbox", contentType = "empty_state") {
-                        EmptyStateView(
-                            title = "No messages yet",
-                            subtitle = "Tap Start chat to begin a conversation.",
-                            actionLabel = "Start chat",
-                            onAction = onNewMessage
-                        )
+                        if (!uiState.permissionState.canReadSms) {
+                            EmptyStateView(
+                                title = "SMS permission required",
+                                subtitle = "Allow SMS access or set Messages as your Default SMS app to see your existing phone messages.",
+                                actionLabel = "Set Default SMS",
+                                onAction = requestDefaultSms
+                            )
+                        } else {
+                            EmptyStateView(
+                                title = "No messages yet",
+                                subtitle = "Tap Start chat to begin a conversation.",
+                                actionLabel = "Start chat",
+                                onAction = onNewMessage
+                            )
+                        }
                     }
                 } else {
                     items(
-                        items = uiState.inboxConversations,
+                        items = safeConversations,
                         key = { it.threadId },
                         contentType = { "conversation_row" }
                     ) { conversation ->
@@ -594,7 +646,7 @@ fun ConversationRowCard(
             Box {
                 IconButton(
                     onClick = { menuExpanded = true },
-                    modifier = Modifier.size(36.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.MoreVert,
@@ -694,12 +746,14 @@ private fun RgbRotatingStartChatFab(
             .drawWithCache {
                 val radius = size.maxDimension
                 onDrawBehind {
-                    rotate(degrees = angleState.value) {
-                        drawCircle(
-                            brush = rgbBrush,
-                            radius = radius,
-                            alpha = 0.18f
-                        )
+                    if (radius > 0f) {
+                        rotate(degrees = angleState.value) {
+                            drawCircle(
+                                brush = rgbBrush,
+                                radius = radius,
+                                alpha = 0.18f
+                            )
+                        }
                     }
                 }
             }
@@ -708,11 +762,13 @@ private fun RgbRotatingStartChatFab(
             .drawWithCache {
                 val radius = size.maxDimension
                 onDrawBehind {
-                    rotate(degrees = angleState.value) {
-                        drawCircle(
-                            brush = rgbBrush,
-                            radius = radius
-                        )
+                    if (radius > 0f) {
+                        rotate(degrees = angleState.value) {
+                            drawCircle(
+                                brush = rgbBrush,
+                                radius = radius
+                            )
+                        }
                     }
                 }
             }

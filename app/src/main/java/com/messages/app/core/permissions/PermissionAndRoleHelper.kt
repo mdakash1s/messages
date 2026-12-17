@@ -22,6 +22,9 @@ data class AppPermissionState(
 ) {
     val hasCoreSmsPermissions: Boolean
         get() = hasReadSms && hasSendSms && hasReceiveSms
+
+    val canReadSms: Boolean
+        get() = hasReadSms || isDefaultSmsApp
 }
 
 object PermissionAndRoleHelper {
@@ -45,6 +48,9 @@ object PermissionAndRoleHelper {
 
     fun isPermissionGranted(context: Context, permission: String): Boolean =
         ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+
+    fun canReadSms(context: Context): Boolean =
+        isPermissionGranted(context, Manifest.permission.READ_SMS) || isDefaultSmsApp(context)
 
     fun hasCoreSmsPermissions(context: Context): Boolean =
         getCoreSmsPermissions().all { isPermissionGranted(context, it) }
@@ -83,7 +89,9 @@ object PermissionAndRoleHelper {
             if (roleManager != null && roleManager.isRoleAvailable(RoleManager.ROLE_SMS)) {
                 roleManager.createRequestRoleIntent(RoleManager.ROLE_SMS)
             } else {
-                null
+                Intent(Telephony.Sms.Intents.ACTION_CHANGE_DEFAULT).apply {
+                    putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, context.packageName)
+                }
             }
         } else {
             Intent(Telephony.Sms.Intents.ACTION_CHANGE_DEFAULT).apply {
@@ -91,6 +99,12 @@ object PermissionAndRoleHelper {
             }
         }
     }.getOrNull()
+
+    fun createAppDetailsSettingsIntent(context: Context): Intent =
+        Intent(
+            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            android.net.Uri.fromParts("package", context.packageName, null)
+        )
 
     fun snapshot(context: Context): AppPermissionState = AppPermissionState(
         hasReadSms = isPermissionGranted(context, Manifest.permission.READ_SMS),

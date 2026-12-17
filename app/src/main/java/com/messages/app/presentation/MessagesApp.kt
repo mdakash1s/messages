@@ -74,7 +74,9 @@ import com.messages.app.presentation.settings.SettingsScreen
 import com.messages.app.presentation.settings.SimSettingsScreen
 import com.messages.app.presentation.settings.ThemeSettingsScreen
 import com.messages.app.presentation.spam.SpamAndBlockedScreen
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class DeepLinkLaunchTarget(
     val threadId: Long = -1L,
@@ -123,9 +125,15 @@ fun MessagesApp(
         val target = deepLinkTarget ?: return@LaunchedEffect
         val addr = target.address
         if (!addr.isNullOrBlank()) {
-            val tid = if (target.threadId > 0) target.threadId else container.smsRepository.getOrCreateThreadId(addr)
-            navController.navigate(MessagesRoutes.conversation(tid, addr)) {
-                launchSingleTop = true
+            val tid = if (target.threadId > 0) target.threadId else runCatching {
+                container.smsRepository.getOrCreateThreadId(addr)
+            }.getOrDefault(-1L)
+            withContext(Dispatchers.Main.immediate) {
+                runCatching {
+                    navController.navigate(MessagesRoutes.conversation(tid, addr)) {
+                        launchSingleTop = true
+                    }
+                }
             }
             onConsumeDeepLink()
         }
@@ -216,9 +224,19 @@ fun MessagesApp(
                     InboxScreen(
                         uiState = uiState,
                         onOpenConversation = { conv ->
-                            navController.navigate(MessagesRoutes.conversation(conv.threadId, conv.address))
+                            runCatching {
+                                navController.navigate(MessagesRoutes.conversation(conv.threadId, conv.address)) {
+                                    launchSingleTop = true
+                                }
+                            }
                         },
-                        onNewMessage = { navController.navigate(MessagesRoutes.NEW_MESSAGE) },
+                        onNewMessage = {
+                            runCatching {
+                                navController.navigate(MessagesRoutes.NEW_MESSAGE) {
+                                    launchSingleTop = true
+                                }
+                            }
+                        },
                         onOpenSearch = { navController.navigate(MessagesRoutes.SEARCH) },
                         onOpenSettings = { navController.navigate(MessagesRoutes.SETTINGS) },
                         onRefreshRoleAndPermissions = { mainViewModel.refreshPermissionsAndSims() },
@@ -262,11 +280,16 @@ fun MessagesApp(
                     route = MessagesRoutes.CONVERSATION,
                     arguments = listOf(
                         navArgument("threadId") { type = NavType.LongType },
-                        navArgument("address") { type = NavType.StringType }
+                        navArgument("address") {
+                            type = NavType.StringType
+                            nullable = true
+                            defaultValue = ""
+                        }
                     )
                 ) { entry ->
                     val threadId = entry.arguments?.getLong("threadId") ?: -1L
-                    val address = Uri.decode(entry.arguments?.getString("address").orEmpty())
+                    val rawAddress = Uri.decode(entry.arguments?.getString("address").orEmpty())
+                    val address = if (rawAddress == "unknown") "" else rawAddress
                     val convViewModel: ConversationViewModel = viewModel(
                         key = "conv_${threadId}_$address",
                         factory = ConversationViewModel.Factory(application, threadId, address, container)
@@ -328,14 +351,21 @@ fun MessagesApp(
                         onOpenContactPicker = { navController.navigate(MessagesRoutes.CONTACT_PICKER) },
                         onSelectRecipient = { addr ->
                             scope.launch {
-                                val tid = contactsVm.resolveThreadId(addr)
-                                navController.navigate(MessagesRoutes.conversation(tid, addr)) {
-                                    popUpTo(MessagesRoutes.NEW_MESSAGE) { inclusive = true }
+                                val tid = runCatching { contactsVm.resolveThreadId(addr) }.getOrDefault(-1L)
+                                withContext(Dispatchers.Main.immediate) {
+                                    runCatching {
+                                        navController.navigate(MessagesRoutes.conversation(tid, addr)) {
+                                            popUpTo(MessagesRoutes.NEW_MESSAGE) { inclusive = true }
+                                            launchSingleTop = true
+                                        }
+                                    }
                                 }
                             }
                         },
                         onRequestContactsPermission = {
-                            contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+                            runCatching {
+                                contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+                            }
                         },
                         onBack = { navController.popBackStack() }
                     )
@@ -352,17 +382,27 @@ fun MessagesApp(
                         onQueryChange = contactsVm::updateQuery,
                         onContactPicked = { contact ->
                             scope.launch {
-                                val tid = contactsVm.resolveThreadId(contact.phoneNumber)
-                                navController.navigate(MessagesRoutes.conversation(tid, contact.phoneNumber)) {
-                                    popUpTo(MessagesRoutes.NEW_MESSAGE) { inclusive = true }
+                                val tid = runCatching { contactsVm.resolveThreadId(contact.phoneNumber) }.getOrDefault(-1L)
+                                withContext(Dispatchers.Main.immediate) {
+                                    runCatching {
+                                        navController.navigate(MessagesRoutes.conversation(tid, contact.phoneNumber)) {
+                                            popUpTo(MessagesRoutes.NEW_MESSAGE) { inclusive = true }
+                                            launchSingleTop = true
+                                        }
+                                    }
                                 }
                             }
                         },
                         onUnknownNumberPicked = { number ->
                             scope.launch {
-                                val tid = contactsVm.resolveThreadId(number)
-                                navController.navigate(MessagesRoutes.conversation(tid, number)) {
-                                    popUpTo(MessagesRoutes.NEW_MESSAGE) { inclusive = true }
+                                val tid = runCatching { contactsVm.resolveThreadId(number) }.getOrDefault(-1L)
+                                withContext(Dispatchers.Main.immediate) {
+                                    runCatching {
+                                        navController.navigate(MessagesRoutes.conversation(tid, number)) {
+                                            popUpTo(MessagesRoutes.NEW_MESSAGE) { inclusive = true }
+                                            launchSingleTop = true
+                                        }
+                                    }
                                 }
                             }
                         },
@@ -381,8 +421,18 @@ fun MessagesApp(
                         onQueryChange = searchVm::updateQuery,
                         onOpenConversation = { tid, addr ->
                             scope.launch {
-                                val resolved = if (tid > 0) tid else searchVm.resolveThreadId(addr)
-                                navController.navigate(MessagesRoutes.conversation(resolved, addr))
+                                val resolved = if (tid > 0) {
+                                    tid
+                                } else {
+                                    runCatching { searchVm.resolveThreadId(addr) }.getOrDefault(-1L)
+                                }
+                                withContext(Dispatchers.Main.immediate) {
+                                    runCatching {
+                                        navController.navigate(MessagesRoutes.conversation(resolved, addr)) {
+                                            launchSingleTop = true
+                                        }
+                                    }
+                                }
                             }
                         },
                         onBack = { navController.popBackStack() }

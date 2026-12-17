@@ -200,6 +200,43 @@ class MessagesRobolectricTest {
     }
 
     @Test
+    fun `system sms data source handles unsorted rows and missing thread ids`() = runTest {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        Shadows.shadowOf(app).grantPermissions(Manifest.permission.READ_SMS)
+
+        val cursor = RoboCursor().apply {
+            setColumnNames(
+                listOf(
+                    Telephony.Sms._ID,
+                    Telephony.Sms.THREAD_ID,
+                    Telephony.Sms.ADDRESS,
+                    Telephony.Sms.BODY,
+                    Telephony.Sms.DATE,
+                    Telephony.Sms.READ,
+                    Telephony.Sms.TYPE
+                )
+            )
+            setResults(
+                arrayOf(
+                    arrayOf<Any>(1L, 0L, "+8801712345678", "Older SMS", 1000L, 1, Telephony.Sms.MESSAGE_TYPE_INBOX),
+                    arrayOf<Any>(2L, 0L, "+8801712345678", "Newest SMS", 3000L, 0, Telephony.Sms.MESSAGE_TYPE_INBOX),
+                    arrayOf<Any>(3L, 55L, "+8801812345678", "Another thread", 2000L, 1, Telephony.Sms.MESSAGE_TYPE_SENT)
+                )
+            )
+        }
+        Shadows.shadowOf(app.contentResolver).setCursor(Telephony.Sms.CONTENT_URI, cursor)
+
+        val dataSource = SystemSmsDataSource(app, SimInfoProvider(app))
+        val conversations = dataSource.loadRawConversations()
+
+        assertEquals(2, conversations.size)
+        assertEquals("Newest SMS", conversations.first().latestBody)
+        assertEquals(2, conversations.first().messageCount)
+        assertEquals(1, conversations.first().unreadCount)
+        assertEquals(55L, conversations[1].threadId)
+    }
+
+    @Test
     fun `inbox screen displays conversations and otp copy pill`() {
         val conv = Conversation(
             threadId = 7L,

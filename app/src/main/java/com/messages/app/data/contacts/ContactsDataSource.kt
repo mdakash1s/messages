@@ -16,6 +16,7 @@ import com.messages.app.domain.repository.ContactsRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
@@ -24,6 +25,7 @@ import kotlinx.coroutines.withContext
 class ContactsDataSource(private val context: Context) : ContactsRepository {
 
     private val avatarCache = LruCache<String, Bitmap>(128)
+    private val refreshTrigger = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
 
     @Volatile
     private var cachedContacts: List<ContactInfo>? = null
@@ -34,15 +36,18 @@ class ContactsDataSource(private val context: Context) : ContactsRepository {
     @Volatile
     private var cachedPermissionGranted: Boolean = false
 
+    fun notifyContactsChanged() {
+        cachedContacts = null
+        refreshTrigger.tryEmit(Unit)
+    }
+
     fun getCachedAvatarBitmap(photoUri: String?): Bitmap? {
         if (photoUri.isNullOrBlank()) return null
         return avatarCache.get(photoUri)
     }
 
     override fun observeContacts(): Flow<List<ContactInfo>> = callbackFlow {
-        val initial = loadAllContacts()
-        trySend(initial)
-
+        var observerRegistered = false
         val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean) {
                 launch(Dispatchers.IO) {
@@ -51,17 +56,35 @@ class ContactsDataSource(private val context: Context) : ContactsRepository {
                 }
             }
         }
-        if (PermissionAndRoleHelper.hasContactsPermission(context)) {
-            runCatching {
-                context.contentResolver.registerContentObserver(
-                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                    true,
-                    observer
-                )
+
+        fun ensureObserverRegistered() {
+            if (!observerRegistered && PermissionAndRoleHelper.hasContactsPermission(context)) {
+                observerRegistered = runCatching {
+                    context.contentResolver.registerContentObserver(
+                        ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                        true,
+                        observer
+                    )
+                    true
+                }.getOrDefault(false)
             }
         }
+
+        ensureObserverRegistered()
+        trySend(loadAllContacts())
+
+        val refreshJob = launch(Dispatchers.IO) {
+            refreshTrigger.collect {
+                ensureObserverRegistered()
+                trySend(loadAllContactsSync(forceRefresh = true))
+            }
+        }
+
         awaitClose {
-            runCatching { context.contentResolver.unregisterContentObserver(observer) }
+            refreshJob.cancel()
+            if (observerRegistered) {
+                runCatching { context.contentResolver.unregisterContentObserver(observer) }
+            }
         }
     }.flowOn(Dispatchers.IO)
 
@@ -105,7 +128,7 @@ class ContactsDataSource(private val context: Context) : ContactsRepository {
                 null
             )?.use { cursor ->
                 if (cursor.moveToFirst()) {
-                    val id = cursor.getLong(0)
+                    val id = if (!cursor.isNull(0)) cursor.getLong(0) else 0L
                     val name = cursor.getString(1).orEmpty()
                     val number = cursor.getString(2).orEmpty().ifBlank { address }
                     val photo = cursor.getString(3)
@@ -192,22 +215,28 @@ class ContactsDataSource(private val context: Context) : ContactsRepository {
                 val colType = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.TYPE)
 
                 while (cursor.moveToNext()) {
-                    val id = if (colId >= 0) cursor.getLong(colId) else 0L
-                    val name = if (colName >= 0) cursor.getString(colName).orEmpty() else ""
-                    val number = if (colNumber >= 0) cursor.getString(colNumber).orEmpty() else ""
+                    val id = if (colId >= 0 && !cursor.isNull(colId)) cursor.getLong(colId) else 0L
+                    val name = if (colName >= 0 && !cursor.isNull(colName)) cursor.getString(colName).orEmpty() else ""
+                    val number = if (colNumber >= 0 && !cursor.isNull(colNumber)) cursor.getString(colNumber).orEmpty() else ""
                     if (number.isBlank()) continue
                     val normalized = PhoneNumberNormalizer.normalize(number)
                     val matchingKey = PhoneNumberNormalizer.matchingKey(normalized)
                     val dedupKey = "$id:$matchingKey"
                     if (!seenKeys.add(dedupKey)) continue
 
-                    val photo = if (colPhoto >= 0) cursor.getString(colPhoto) else null
-                    val type = if (colType >= 0) cursor.getInt(colType) else ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE
-                    val label = ContactsContract.CommonDataKinds.Phone.getTypeLabel(
-                        context.resources,
-                        type,
-                        null
-                    ).toString()
+                    val photo = if (colPhoto >= 0 && !cursor.isNull(colPhoto)) cursor.getString(colPhoto) else null
+                    val type = if (colType >= 0 && !cursor.isNull(colType)) {
+                        cursor.getInt(colType)
+                    } else {
+                        ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE
+                    }
+                    val label = runCatching {
+                        ContactsContract.CommonDataKinds.Phone.getTypeLabel(
+                            context.resources,
+                            type,
+                            null
+                        )?.toString()
+                    }.getOrNull()
 
                     val info = ContactInfo(
                         id = id,
